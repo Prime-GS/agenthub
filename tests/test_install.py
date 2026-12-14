@@ -1,6 +1,10 @@
+import os
+import tempfile
 import unittest
+from unittest import mock
 
 from agenthub import config as c
+from agenthub import install
 from agenthub.install import unit_quote, units
 
 GIB = 1 << 30
@@ -11,8 +15,8 @@ class UnitsTest(unittest.TestCase):
         cfg = c.build({'machine': {'desktop_reserve': '2G'}}, 8 * GIB)
         out = units('agenthubtest', cfg, python='/usr/bin/python3', root='/src/agenthub')
         self.assertEqual(sorted(out), ['agenthubtest-p0.slice', 'agenthubtest-p1.slice', 'agenthubtest-p2.slice',
-                                       'agenthubtest-p3.slice', 'agenthubtest.service', 'agenthubtest.slice',
-                                       'agenthubtest.socket'])
+                                       'agenthubtest-p3.slice', 'agenthubtest-tasks.service', 'agenthubtest.service',
+                                       'agenthubtest.slice', 'agenthubtest.socket'])
         self.assertIn(f'MemoryHigh={6 * GIB}\nMemoryMax={int(6 * GIB * 1.1)}\nIOWeight=80\n', out['agenthubtest.slice'])
         # budget × 1.1 would pass the RAM: capped 512 MiB under it
         capped = units('agenthubtest', c.build({'machine': {'desktop_reserve': '600M'}}, 8 * GIB))
@@ -31,6 +35,69 @@ class UnitsTest(unittest.TestCase):
         out = units('agenthubtest', c.build({}, 8 * GIB), python='/opt/py 3/python3', root='/src/my repo')
         self.assertIn('ExecStart="/opt/py 3/python3" -P -m agenthub hub', out['agenthubtest.service'])
         self.assertIn('Environment="PYTHONPATH=/src/my repo" AGENTHUB_PREFIX=agenthubtest', out['agenthubtest.service'])
+
+
+    def test_tasks_service_runs_the_dispatcher(self):
+        out = units('agenthubtest', c.build({}, 8 * GIB), python='/opt/py 3/python3', root='/src/my repo',
+                    tasks_toml='/cfg/100%/tasks.toml')
+        unit = out['agenthubtest-tasks.service']
+        self.assertIn('Type=simple\nExecStart="/opt/py 3/python3" -P -m agenthub tasks serve\n', unit)
+        self.assertIn('Environment="PYTHONPATH=/src/my repo" AGENTHUB_PREFIX=agenthubtest\n', unit)
+        self.assertIn('Environment="AGENTHUB_TASKS_CONFIG=/cfg/100%%/tasks.toml"\n', unit)
+        self.assertIn('ConditionPathExists=/cfg/100%%/tasks.toml\n', unit)   # boots without a queue skip it
+        self.assertIn('Restart=on-failure\n', unit)
+        self.assertIn('RestartPreventExitStatus=78\n', unit)                 # a second dispatcher: no restart loop
+        self.assertIn('After=agenthubtest.socket\n', unit)
+        self.assertIn('[Install]\nWantedBy=default.target\n', unit)
+
+
+class InstallTest(unittest.TestCase):
+    """install/uninstall with systemctl recorded: the tasks service is enabled, and started only with its config."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = tmp.name
+        self.calls = []
+        env = {'XDG_CONFIG_HOME': os.path.join(self.dir, 'config'), 'XDG_RUNTIME_DIR': os.path.join(self.dir, 'run'),
+               'AGENTHUB_PREFIX': 'agenthubtest', 'AGENTHUB_CONFIG': os.path.join(self.dir, 'none.toml'),
+               'AGENTHUB_TASKS_CONFIG': os.path.join(self.dir, 'tasks.toml'), 'HOME': self.dir}
+        for p in (mock.patch.dict(os.environ, env),
+                  mock.patch.object(install.system, 'systemctl', side_effect=lambda *a, **k: self.calls.append(a)),
+                  mock.patch.object(install.extras, 'report', return_value=[]),
+                  mock.patch.object(install.extras, 'installed', return_value=False),
+                  mock.patch.object(install.system, 'Cgroups',
+                                    return_value=mock.Mock(base=os.path.join(self.dir, 'cg'))),
+                  mock.patch('builtins.print')):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def unit(self):
+        return os.path.join(self.dir, 'config', 'systemd', 'user', 'agenthubtest-tasks.service')
+
+    def test_enabled_but_not_started_without_config(self):
+        install.install()
+        self.assertTrue(os.path.exists(self.unit()))
+        self.assertIn(('enable', 'agenthubtest-tasks.service'), self.calls)
+        self.assertNotIn(('enable', '--now', 'agenthubtest-tasks.service'), self.calls)
+
+    def test_started_when_config_exists(self):
+        open(os.environ['AGENTHUB_TASKS_CONFIG'], 'w').close()
+        install.install()
+        self.assertIn(('enable', '--now', 'agenthubtest-tasks.service'), self.calls)
+
+    def test_runtime_install_never_starts_the_queue(self):
+        open(os.environ['AGENTHUB_TASKS_CONFIG'], 'w').close()
+        install.install(runtime=True)
+        self.assertFalse([a for a in self.calls if 'agenthubtest-tasks.service' in a])
+
+    def test_uninstall_removes_it(self):
+        install.install()
+        self.calls.clear()
+        install.uninstall()
+        self.assertFalse(os.path.exists(self.unit()))
+        self.assertIn(('stop', 'agenthubtest-tasks.service'), self.calls)
+        self.assertIn(('disable', 'agenthubtest-tasks.service'), self.calls)
 
 
 if __name__ == '__main__':

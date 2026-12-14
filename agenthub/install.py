@@ -1,4 +1,4 @@
-"""Installs the systemd user units (slices, socket, service) and the `agenthub` command, and removes them."""
+"""Installs the systemd user units (slices, socket, services) and the `agenthub` command, and removes them."""
 import glob
 import os
 import shlex
@@ -29,8 +29,21 @@ def memory_max(cfg):
     return max(cfg.agent_budget, min(int(cfg.agent_budget * 1.1), cfg.total_ram - (512 << 20)))
 
 
-def units(pfx, cfg, python=sys.executable, root=system.ROOT):
+def tasks_config():
+    """The task queue's config file; the queue's service starts only when it exists."""
+    if os.environ.get('AGENTHUB_TASKS_CONFIG'):
+        return os.path.abspath(os.environ['AGENTHUB_TASKS_CONFIG'])
+    base = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
+    return os.path.join(base, 'agenthub', 'tasks.toml')
+
+
+def tasks_unit(pfx):
+    return f'{pfx}-tasks.service'
+
+
+def units(pfx, cfg, python=sys.executable, root=system.ROOT, tasks_toml=None):
     """{file name: content} for every unit agenthub needs; numbers come from the config at install time."""
+    tasks_toml = tasks_toml or tasks_config()
     out = {
         system.root_slice(pfx): (
             '[Unit]\nDescription=agenthub: agent work\n\n'
@@ -54,6 +67,14 @@ def units(pfx, cfg, python=sys.executable, root=system.ROOT):
         f'[Service]\nType=notify\nNotifyAccess=main\nExecStart={unit_quote(python)} -P -m agenthub hub\n{env}'
         'WatchdogSec=30\nRestart=on-failure\nRestartSec=1\nRestartPreventExitStatus=78\n'
         'MemoryMax=256M\nCPUWeight=200\n')
+    # the dispatcher of the task queue: lives long, starts executors through the hub; exit 78 = another one serves
+    tasks_env = env + f'Environment={unit_quote("AGENTHUB_TASKS_CONFIG=" + tasks_toml)}\n'
+    out[tasks_unit(pfx)] = (
+        f'[Unit]\nDescription=agenthub: task queue dispatcher\nWants={pfx}.socket\nAfter={pfx}.socket\n'
+        f'ConditionPathExists={tasks_toml.replace("%", "%%")}\n\n'
+        f'[Service]\nType=simple\nExecStart={unit_quote(python)} -P -m agenthub tasks serve\n{tasks_env}'
+        'Restart=on-failure\nRestartSec=10\nRestartPreventExitStatus=78\nTimeoutStopSec=90\n\n'
+        '[Install]\nWantedBy=default.target\n')
     return out
 
 
@@ -102,23 +123,32 @@ def install(runtime=False):
     system.systemctl('daemon-reload', check=True)
     system.systemctl('enable' if not runtime else 'start', *(['--now'] if not runtime else []), f'{pfx}.socket',
                      check=True)
+    # a runtime install (the integration tests) never starts the queue: it would take the owner's real tasks
+    queue = not runtime and os.path.exists(tasks_config())
+    if not runtime:
+        system.systemctl('enable', *(['--now'] if queue else []), tasks_unit(pfx))
     print(f'installed {len(units(pfx, cfg))} units in {directory}; socket {system.socket_path(pfx)}')
     print(f'agent budget {configmod.format_size(cfg.agent_budget)}, desktop reserve '
           f'{configmod.format_size(cfg.desktop_reserve)} (config: {cfg.source})')
     for line in extras.report(cfg):
         print(line)
+    if not runtime:
+        print(f'task queue: {tasks_unit(pfx)} ' + ('started' if queue else f'starts once {tasks_config()} exists '
+                                                    f'(then `systemctl --user start {tasks_unit(pfx)}`)'))
     return 0
 
 
 def uninstall(runtime=False):
     pfx = system.prefix()
     directory = unit_dir(runtime)
+    system.systemctl('stop', tasks_unit(pfx))   # apart: a unit an older install never wrote fails only its own call
     system.systemctl('stop', f'{pfx}.socket', f'{pfx}.service')
     if not runtime:
         system.systemctl('disable', f'{pfx}.socket')
+        system.systemctl('disable', tasks_unit(pfx))
     removed = 0
     for name in [system.root_slice(pfx), *(system.class_slice(pfx, c) for c in CLASSES), f'{pfx}.socket',
-                 f'{pfx}.service']:
+                 f'{pfx}.service', tasks_unit(pfx)]:
         try:
             os.unlink(os.path.join(directory, name))
             removed += 1
@@ -133,7 +163,7 @@ def uninstall(runtime=False):
     except FileNotFoundError:
         pass
     system.systemctl('daemon-reload')
-    system.systemctl('reset-failed', f'{pfx}.socket', f'{pfx}.service')
+    system.systemctl('reset-failed', f'{pfx}.socket', f'{pfx}.service', tasks_unit(pfx))
     base = system.Cgroups(pfx).base
     # run scopes and fail-open `-direct-` scopes alike: stopping a slice would kill them
     running = sorted(os.path.basename(d) for d in glob.glob(os.path.join(base, '*.slice', '*.scope'))

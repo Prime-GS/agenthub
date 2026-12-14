@@ -29,8 +29,9 @@ Non-goals:
 | Component | Role |
 |---|---|
 | `agenthubd` | The hub (`agenthub hub`): one process per user, systemd user service, socket-activated. Holds sessions, runs, the queue; decides admission and shedding. |
-| `agenthub` | The client CLI: `run`, `status`, `why`, `stop`, `admissions`, `session start\|end\|prio`, `hook`, `wrap`, `mcp`, `install`, `uninstall`, `root-extras`. Runs commands in the caller's context. |
-| systemd units | `agenthub.socket`, `agenthub.service`, `agenthub.slice` and four class slices. |
+| `agenthub` | The client CLI: `run`, `status`, `why`, `stop`, `admissions`, `session start\|end\|prio`, `hook`, `wrap`, `mcp`, `install`, `uninstall`, `root-extras`, `task add\|ls\|show\|cancel\|answer\|inbox\|pause\|resume`, `tasks serve`. Runs commands in the caller's context. |
+| Task queue | `agenthub tasks serve`: a daemon that drives queued tasks of several repositories through a `claude -p` executor in its own worktree, a check and landing; executors are ordinary hub runs (`--kind agent`). See [tasks.md](tasks.md). |
+| systemd units | `agenthub.socket`, `agenthub.service`, `agenthub.slice` and four class slices; `agenthub-tasks.service` for the task queue (started only when its config exists). |
 | Integrations | Claude Code plugin in `claude-code/` (hooks; `agenthub status --line` for the status line); `agenthub wrap` (shims in `PATH`) and `agenthub mcp` (an MCP server) for other agents — [other-agents.md](other-agents.md). |
 
 ### 2.1 Slice layout

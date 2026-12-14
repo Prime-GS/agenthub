@@ -1,0 +1,142 @@
+# Task queue
+
+The load hub decides when a heavy command may run. The task queue sits on top of it: you put many tasks from
+several repositories into one queue, and a daemon works through them unattended, as fast as the hub lets it,
+never more than the machine can take. Each task gets its own git worktree and its own `claude -p` executor; the
+result is checked, landed by the project's rule, and anything that needs the owner lands in an inbox.
+
+## Parts
+
+| Part | Role |
+|---|---|
+| `agenthub task …` | The CLI: `add` (one task, or a batch with `--from FILE.jsonl`, one JSON object per line), `ls`, `show`, `cancel`, `answer`, `inbox`, `pause`, `resume`. It writes to the queue's SQLite database (WAL) directly; there is no socket. |
+| `agenthub tasks serve` | The dispatcher, one per machine (a `flock` on `<state_dir>/dispatcher.lock`; a second one exits with status 78 and a message). |
+| `agenthub-tasks.service` | Runs the dispatcher. `agenthub install` writes and enables it, and starts it only when the tasks config exists (`ConditionPathExists=` keeps it off at boot otherwise); `agenthub uninstall` removes it. |
+
+## States
+
+```
+queued ──> running ──> merging ──> done
+   ^          │           │
+   │          ├─> needs_owner (a question, or a branch waiting for the owner) ── task answer ──┐
+   │          └─> failed                                                                     │
+   └──────────────────────────────────────────────────────────────────────────────────────┘
+any state that is not done or failed ──> cancelled (task cancel)
+```
+
+A task is ready when it is `queued` and every task it depends on is `done`. Ready tasks start by priority, then
+by the time they were added; projects mix freely. Classes and aging between projects are the hub's job: the
+executor's session gets the class of the project's path from the hub config.
+
+## How a task runs
+
+Every 5 seconds the dispatcher looks at the queue. Unless it is paused, it starts ready tasks while fewer than
+`max_running` executors run: the task moves `queued > running` in one compare-and-set, and a worker thread runs:
+
+1. **Executor.** A worktree `<repo>/.agenthub/worktrees/T<id>` on branch `agenthub/T<id>-<slug>` from the project
+   base, and `claude -p` with the brief, through `agenthub run --session task-<id> --kind agent`. It waits in the
+   hub's queue like any heavy command. Uncommitted changes after a successful run are committed.
+2. **Check.** The task's check (or the project's) runs in the worktree, also through the hub.
+3. **Landing** (`merging`), one at a time per repository: by the project's `mode`.
+   - `branch` (default): the branch stays; the task goes to `needs_owner` with the question
+     "branch `<branch>` is ready: …". Answering puts it back in the queue.
+   - `push`: rebase onto `<remote>/<base>`, run the project check, push `HEAD` to the base.
+
+What each outcome does:
+
+| Outcome | Next |
+|---|---|
+| executor done, check passes | `merging`, then landing |
+| executor done, check fails | like failed, with the check's tail |
+| question | `needs_owner`, the question in the inbox |
+| failed, timeout | attempt + 1; while attempts < `max_attempts` (2): back to `queued` with the failure and the log tail appended to the brief; then `failed` and a line in the inbox |
+| usage limit | back to `queued`, attempt not spent; no new task starts until the reset time the executor reported (30 minutes when it gave none) |
+| shed by the hub (exit 75) | back to `queued`, attempt not spent |
+| refused by the hub (exit 69, or 2 for an unknown kind) | `failed`, the dispatcher pauses: the hub config needs a fix |
+| landed | `done` |
+| landing check fails | like failed (the next attempt sees the check output) |
+| landing check shed by the hub | stays `merging`, landed again on a later tick |
+| push rejected twice because the base moved | stays `merging`, landed again; after 3 such races `needs_owner` |
+| rebase conflict | a merge task (below); the task waits in `merging` |
+
+### Conflicts: the merge task
+
+When the rebase conflicts, the dispatcher adds a task of kind `merge` (`parent` = the task, same project, same
+worktree and branch, title `merge T<id>`). Its brief holds the task's brief and summary and, for every task of
+the same project that already landed and touched the conflicting files, that task's title, brief, summary and
+`git show --stat` plus its diff of those files (at most 400 lines), with the instruction: rebase onto the base,
+resolve every conflict so the specs of both tasks hold, run the checks, commit. It goes through the queue like
+any task. When it is done the original task is landed again; when it fails, the original fails too. A conflict
+that comes back after `max_attempts` merge tasks fails the original.
+
+## Pauses and the inbox
+
+- **By hand:** `agenthub task pause` / `resume`. A pause stops only new tasks; running ones go on. It differs
+  from `agenthub admissions pause`, which holds every heavy command on the machine, live sessions included.
+- **Usage limit:** a pause until the reset time; it lifts by itself (or `task resume`).
+- **Quality stop:** after a work task fails, if `fail_limit` (3) of the last `fail_window` (10) finished tasks
+  failed, the dispatcher pauses and says so. A pause by hand or by quality stays until `task resume`.
+- **Inbox:** everything that needs the owner (questions, branches ready, failures, pauses) is a dated line in
+  `<state_dir>/inbox.md` and a desktop notification when `notify-send` is installed. `agenthub task inbox` lists
+  the tasks waiting for the owner; `agenthub task answer ID "text"` appends the answer to the brief and queues the
+  task again.
+
+## Restarts
+
+On start the dispatcher puts tasks left in `running` back to `queued` without spending an attempt; the worktree
+is reused. Tasks in `merging` stay there and are landed again (or keep waiting for their merge task). On
+`SIGTERM` running steps get 60 seconds to finish; tasks still running then go back to `queued`.
+
+## Config: `~/.config/agenthub/tasks.toml`
+
+Separate from the hub config on purpose: every hook reads the hub config, and a typo in the task settings must not
+break it. `$AGENTHUB_TASKS_CONFIG` points to another file.
+
+```toml
+[tasks]
+max_running = 3        # executors at once; default: the size of the hub's `agents` pool, else 4
+task_timeout = "45m"   # one executor run
+fail_window = 10       # quality stop: look at this many finished tasks
+fail_limit = 3         # ... and pause when this many of them failed
+claude = "claude"      # the executor binary
+agenthub = "agenthub"  # the hub client
+
+[[projects]]
+path = "~/work/app"
+base = "main"
+remote = "origin"
+mode = "push"          # rebase, check, push to the base
+check = "make test"
+model = "sonnet"
+effort = "medium"
+priority = 1
+
+[[projects]]
+path = "~/work/site"   # mode "branch": every branch waits for the owner
+```
+
+A task's own `check`, `agent`, `model`, `effort` and `priority` win over the project's.
+
+## Safety
+
+- Executors run `claude -p` with `--permission-mode bypassPermissions` inside their worktree: give the queue only
+  repositories and briefs you would hand to an unattended agent.
+- Executors never bypass the hub: they run with `--kind agent`, and the kind takes a unit of the `agents` pool, so
+  the pool size caps how many run at once on the whole machine. Add the kind to the hub config with a pattern
+  that matches no command, so only an explicit `--kind agent` uses it:
+
+  ```toml
+  [pools]
+  agents = 3
+
+  [[kinds]]
+  name = "agent"
+  match = '(?!)'
+  estimate = "600M"
+  pools = ["agents"]
+  ```
+
+  The hub reads a new kind after `systemctl --user restart agenthub.service`. The restart drops the hub's queue:
+  live sessions keep running and their waiting commands go on without the hub, so restart at a quiet moment.
+- Landing in `push` mode never forces: a rejected push is retried after a fresh rebase, a conflict goes to a
+  merge task, and nothing is pushed without the project check passing.
