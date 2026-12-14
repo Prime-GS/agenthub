@@ -23,6 +23,7 @@ SCHEMA = {'type': 'object',
 EX_TEMPFAIL = 75      # agenthub run: shed by the hub, wait expired or cancelled
 EX_UNAVAILABLE = 69   # agenthub run: refused
 EX_USAGE = 2          # agenthub run: unknown kind or pool
+HUB_SAID = re.compile(r'^agenthub: (?:refused|unknown (?:kind|pool))', re.M)   # the client's own words, not the executor's exit
 LIMIT_TEXT = re.compile(r'(usage|rate)[ _-]?limit|limit reached|too many requests', re.I)
 LIMIT_WAIT = 1800
 GIT_TIMEOUT = 120
@@ -275,7 +276,7 @@ def read_result(code, out, err):
     if res is None:
         if code == EX_TEMPFAIL:
             return 'shed', f'the hub did not run the executor (exit 75): {tail(err, 3)}', None, None, None
-        if code in (EX_UNAVAILABLE, EX_USAGE):
+        if code in (EX_UNAVAILABLE, EX_USAGE) and HUB_SAID.search(err):
             return 'refused', f'the hub refused the executor (exit {code}): {tail(err, 3)}', None, None, None
         if LIMIT_TEXT.search(out + '\n' + err):
             return 'limit', tail(out + '\n' + err, 3), None, None, reset_time(out + '\n' + err, time.time())

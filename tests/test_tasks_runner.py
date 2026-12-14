@@ -189,6 +189,15 @@ class ExecutorTest(RunnerCase):
                 self.assertIn(f'exit {code}', out.summary)
                 self.assertIn('stub hub' if code != 2 else 'unknown kind', out.summary)
 
+    def test_executor_exit_2_or_69_without_hub_words_is_a_failure(self):
+        # Only the hub client's own line pauses the queue as a config problem; the executor's exit code does not.
+        for code in (2, 69):
+            with self.subTest(code=code):
+                status = runner.read_result(code, '', 'error: bad option --foo\n')[0]
+                self.assertEqual(status, 'failed')
+        self.assertEqual(runner.read_result(2, '', "agenthub: unknown kind 'agent'\n")[0], 'refused')
+        self.assertEqual(runner.read_result(2, '', "agenthub: unknown pool 'agents'\n")[0], 'refused')
+
     def test_uncommitted_work_is_committed(self):
         out = self.run_task(self.task(tid=5, title='Tidy up', brief='STUB:dirty b.txt left over'))
         self.assertEqual((out.status, out.files), ('done', ['b.txt']))
