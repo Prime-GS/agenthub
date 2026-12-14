@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""Stand-in for the agenthub CLI in task tests: no hub.
+
+`run [options] -- CMD…` and `run [options] --shell CMD` run the command directly; `session …` exits 0.
+STUB_AGENTHUB_EXIT=<code> makes `run` exit with that code without running anything (75 shed, 69 refused).
+STUB_AGENTHUB_LOG=<file> gets each call's argv as one JSON line.
+"""
+import json
+import os
+import sys
+
+VALUED = {'--session', '--kind', '--estimate', '--wait', '--pool', '--grant'}
+
+
+def main(args):
+    if os.environ.get('STUB_AGENTHUB_LOG'):
+        with open(os.environ['STUB_AGENTHUB_LOG'], 'a', encoding='utf-8') as f:
+            f.write(json.dumps(args) + '\n')
+    if args[:1] != ['run']:
+        return 0
+    if os.environ.get('STUB_AGENTHUB_EXIT'):
+        code = int(os.environ['STUB_AGENTHUB_EXIT'])
+        print({75: 'agenthub: cancelled: stub hub shed the run', 69: 'agenthub: refused: stub hub refused the run',
+               2: 'agenthub: unknown kind: agent'}.get(code, f'agenthub: stub exit {code}'), file=sys.stderr)
+        return code
+    i, argv = 1, None
+    while i < len(args):
+        a = args[i]
+        if a == '--':
+            argv = args[i + 1:]
+            break
+        if a == '--shell':
+            argv = ['bash', '-c', args[i + 1]]
+            break
+        i += 2 if a in VALUED else 1
+    if not argv:
+        print('agenthub: nothing to run', file=sys.stderr)
+        return 2
+    sys.stdout.flush()
+    os.execvp(argv[0], argv)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

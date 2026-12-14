@@ -1,0 +1,105 @@
+#!/usr/bin/env python3
+"""Stand-in for `claude -p … --output-format json` in task tests: acts by marker lines in the prompt.
+
+Status markers (the first one wins; markers after the last "Owner's answer:" are read before the rest):
+  STUB:done <relpath> <text>      append text to the file, commit, answer done
+  STUB:conflict <relpath> <text>  replace the file's first line with text, commit, answer done
+  STUB:dirty <relpath> <text>     append text to the file without committing, answer done
+  STUB:plain <text>               success without structured_output, result = text
+  STUB:question <text>            answer question
+  STUB:fail <text>                answer failed
+  STUB:limit <epoch>              usage limit error (api_error_status 429)
+STUB:sleep <sec> always applies, before the status. No status marker: done, nothing changed.
+The argv and the prompt go to stderr, so the runner's log shows what the executor got.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+STATUSES = ('done', 'conflict', 'dirty', 'plain', 'question', 'fail', 'limit')
+MARKER = re.compile(r'STUB:(\w+)(?:[ \t]+([^\n]*))?')
+ANSWER = "Owner's answer:"
+
+
+def prompt_of(args):
+    if '-p' in args:
+        i = args.index('-p')
+        if i + 1 < len(args) and not args[i + 1].startswith('--'):
+            return args[i + 1]
+    return sys.stdin.read()
+
+
+def git(*args):
+    subprocess.run(['git', '-c', 'user.name=stub', '-c', 'user.email=stub@example.invalid', *args], check=True,
+                   stdout=subprocess.DEVNULL)
+
+
+def split(rest):
+    path, _, text = (rest or '').strip().partition(' ')
+    return path, text.strip() or 'stub'
+
+
+def write(path, text, first_line):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    lines = open(path, encoding='utf-8').read().splitlines() if os.path.exists(path) else []
+    if first_line:
+        lines[:1] = [text]
+    else:
+        lines.append(text)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(lines) + '\n')
+
+
+def result(status=None, summary='', question=None, files=None, **extra):
+    res = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': summary, 'session_id': 'stub',
+           'total_cost_usd': 0.01, 'usage': {'input_tokens': 10, 'output_tokens': 5}}
+    if status:
+        so = {'status': status, 'summary': summary}
+        if question is not None:
+            so['question'] = question
+        if files is not None:
+            so['files'] = files
+        res['structured_output'] = so
+    res.update(extra)
+    return res
+
+
+def main(args):
+    prompt = prompt_of(args)
+    print('stub claude argv: ' + json.dumps(args[:1] + [a for a in args[1:] if a != prompt]), file=sys.stderr)
+    print('stub claude prompt:\n' + prompt, file=sys.stderr)
+    markers = MARKER.findall(prompt)
+    if ANSWER in prompt:
+        markers = MARKER.findall(prompt.rsplit(ANSWER, 1)[1]) + markers
+    for name, rest in markers:
+        if name == 'sleep':
+            time.sleep(float(rest.split()[0]))
+    name, rest = next(((n, r) for n, r in markers if n in STATUSES), ('', ''))
+    code = 0
+    if name in ('done', 'conflict', 'dirty'):
+        path, text = split(rest)
+        write(path, text, first_line=name == 'conflict')
+        if name != 'dirty':
+            git('add', '--', path)
+            git('commit', '-q', '-m', f'stub: {text}')
+        res = result('done', text, files=[path])
+    elif name == 'plain':
+        res = result(None, rest or 'plain answer')
+    elif name == 'question':
+        res = result('question', 'needs the owner', question=rest or 'which one?')
+    elif name == 'fail':
+        res = result('failed', rest or 'stub failure')
+    elif name == 'limit':
+        res = result(None, f'Claude AI usage limit reached|{rest.strip()}', is_error=True, api_error_status=429)
+        code = 1
+    else:
+        res = result('done', 'nothing to do', files=[])
+    print(json.dumps(res))
+    return code
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
