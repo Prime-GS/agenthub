@@ -39,9 +39,10 @@ def tasks_unit(pfx):
     return f'{pfx}-tasks.service'
 
 
-def units(pfx, cfg, python=sys.executable, root=system.ROOT, tasks_toml=None):
+def units(pfx, cfg, python=sys.executable, root=system.ROOT, tasks_toml=None, path=None):
     """{file name: content} for every unit agenthub needs; numbers come from the config at install time."""
     tasks_toml = tasks_toml or tasks_config()
+    path = os.environ.get('PATH', '') if path is None else path
     out = {
         system.root_slice(pfx): (
             '[Unit]\nDescription=agenthub: agent work\n\n'
@@ -67,6 +68,8 @@ def units(pfx, cfg, python=sys.executable, root=system.ROOT, tasks_toml=None):
         'MemoryMax=256M\nCPUWeight=200\n')
     # the dispatcher of the task queue: lives long, starts executors through the hub; exit 78 = another one serves
     tasks_env = env + f'Environment={unit_quote("AGENTHUB_TASKS_CONFIG=" + tasks_toml)}\n'
+    if path:   # the user manager's PATH rarely has ~/.local/bin; executors need the PATH their owner uses
+        tasks_env += f'Environment={unit_quote("PATH=" + path)}\n'
     out[tasks_unit(pfx)] = (
         f'[Unit]\nDescription=agenthub: task queue dispatcher\nWants={pfx}.socket\nAfter={pfx}.socket\n'
         f'ConditionPathExists={tasks_toml.replace("%", "%%")}\n\n'

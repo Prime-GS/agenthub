@@ -11,7 +11,7 @@ result is checked, landed by the project's rule, and anything that needs the own
 |---|---|
 | `agenthub task …` | The CLI: `add` (one task, or a batch with `--from FILE.jsonl`, one JSON object per line), `ls`, `show`, `cancel`, `answer`, `inbox`, `pause`, `resume`. It writes to the queue's SQLite database (WAL) directly; there is no socket. In a batch a line may carry `"key": "name"`, and a later line of the same file may name it in `after` next to task ids, so the parts of one big task go in at once: `{"key": "api", …}`, then `{"after": ["api"], …}`. |
 | `agenthub tasks serve` | The dispatcher, one per machine (a `flock` on `<state_dir>/dispatcher.lock`; a second one exits with status 78 and a message). |
-| `agenthub-tasks.service` | Runs the dispatcher. `agenthub install` writes and enables it, and starts it only when the tasks config exists (`ConditionPathExists=` keeps it off at boot otherwise); `agenthub uninstall` removes it. |
+| `agenthub-tasks.service` | Runs the dispatcher. `agenthub install` writes and enables it, and starts it only when the tasks config exists (`ConditionPathExists=` keeps it off at boot otherwise); `agenthub uninstall` removes it. The unit carries the `PATH` of the shell that ran `agenthub install`: the user manager's own `PATH` rarely has `~/.local/bin`, where `claude` and `agenthub` usually live; run `agenthub install` again after the `PATH` changes. |
 
 ## States
 

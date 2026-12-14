@@ -46,6 +46,9 @@ class UnitsTest(unittest.TestCase):
         self.assertIn('Environment="AGENTHUB_TASKS_CONFIG=/cfg/100%%/tasks.toml"\n', unit)
         self.assertIn('ConditionPathExists=/cfg/100%%/tasks.toml\n', unit)   # boots without a queue skip it
         self.assertIn('KillMode=mixed\nTimeoutStopSec=120\n', unit)   # the dispatcher stops its executors itself
+        with_path = units('agenthubtest', c.build({}, 8 * GIB), path='/home/u/.local/bin:/usr/bin')
+        self.assertIn('Environment="PATH=/home/u/.local/bin:/usr/bin"\n', with_path['agenthubtest-tasks.service'])
+        self.assertNotIn('"PATH=', with_path['agenthubtest.service'])   # the hub itself keeps the manager's PATH
         self.assertIn('Restart=on-failure\n', unit)
         self.assertIn('RestartPreventExitStatus=78\n', unit)                 # a second dispatcher: no restart loop
         self.assertIn('After=agenthubtest.socket\n', unit)
