@@ -35,7 +35,12 @@ Every 5 seconds the dispatcher looks at the queue. Unless it is paused, it start
 
 1. **Executor.** A worktree `<repo>/.agenthub/worktrees/T<id>` on branch `agenthub/T<id>-<slug>` from the project
    base, and `claude -p` with the brief, through `agenthub run --session task-<id> --kind agent`. It waits in the
-   hub's queue like any heavy command. Uncommitted changes after a successful run are committed.
+   hub's queue like any heavy command. The executor does not commit: when it answers `done`, the queue commits
+   every tracked file it changed and the new files it lists in `files`; other untracked files (caches, build
+   output) stay out and are named in the summary. The executor and its checks run with `AGENTHUB_TASK=<id>` in
+   their environment: no one sits at a terminal for them, so a hook that waits for the user (a Stop hook that
+   lingers to wake the session later) should return at once when it is set, or `claude -p` waits for it before
+   it exits.
 2. **Check.** The task's check (or the project's) runs in the worktree, also through the hub.
 3. **Landing** (`merging`), one at a time per repository: by the project's `mode`.
    - `branch` (default): the branch stays; the task goes to `needs_owner` with the question

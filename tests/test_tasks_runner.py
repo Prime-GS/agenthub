@@ -148,7 +148,7 @@ class ExecutorTest(RunnerCase):
         self.assertEqual(schema['required'], ['status', 'summary'])
         prompt = claude[2]
         self.assertIn('Task T1: Add a file', prompt)
-        self.assertIn('Commit your changes on the current branch (agenthub/T1-add-a-file)', prompt)
+        self.assertIn('Stay on the current branch (agenthub/T1-add-a-file)', prompt)
         self.assertIn('status "question"', prompt)
 
     def test_check_named_in_the_prompt(self):
@@ -316,6 +316,37 @@ class CleanupAndStopTest(RunnerCase):
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(result[0][0], -15)   # SIGTERM
         self.assertEqual(runner.LIVE, set())
+
+
+class CommitTest(RunnerCase):
+    def test_commit_takes_tracked_changes_and_listed_new_files_only(self):
+        out = self.run_task(self.task(brief='STUB:plain nothing yet'))
+        wt = out.worktree
+        with open(os.path.join(wt, 'README'), 'a') as f:
+            f.write('third\n')
+        for name in ('new.txt', 'junk.pyc'):
+            with open(os.path.join(wt, name), 'w') as f:
+                f.write('x\n')
+        left = runner.commit_leftovers(self.task(), wt, [os.path.join(wt, 'new.txt'), '../outside.txt', 'gone.txt'])
+        self.assertEqual(left, ['junk.pyc'])
+        self.assertEqual(sorted(sh(wt, 'show', '--name-only', '--format=', 'HEAD').split()), ['README', 'new.txt'])
+
+    def test_nothing_to_commit_makes_no_commit(self):
+        out = self.run_task(self.task(brief='STUB:plain nothing'))
+        head = sh(out.worktree, 'rev-parse', 'HEAD')
+        self.assertEqual(runner.commit_leftovers(self.task(), out.worktree), [])
+        self.assertEqual(sh(out.worktree, 'rev-parse', 'HEAD'), head)
+
+    def test_prompt_leaves_committing_to_the_queue(self):
+        text = runner.prompt_for(self.task(), 'agenthub/T1-x', None)
+        self.assertIn('Do not commit', text)
+        self.assertIn('"files"', text)
+
+    def test_executor_and_check_see_the_task_id(self):
+        out = self.run_task(self.task(tid=5, brief='STUB:done a.txt hi'))
+        ok, _ = runner.run_check(self.task(tid=5, check_cmd='test "$AGENTHUB_TASK" = 5'), self.project, self.settings,
+                                 out.worktree)
+        self.assertTrue(ok)
 
 
 if __name__ == '__main__':

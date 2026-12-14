@@ -163,7 +163,9 @@ def prompt_for(task, branch, check, reused=False):
         parts.append(task['brief'])
     rules = ['Rules:',
              '- Work only inside the current directory: it is a git worktree made for this task.',
-             f'- Commit your changes on the current branch ({branch}); do not switch branches and do not push.']
+             f'- Stay on the current branch ({branch}). Do not commit, switch branches or push: when you answer '
+             '"done", the queue commits every tracked file you changed and every new file you list in "files" '
+             '(paths relative to this directory). Leave build output and caches out of "files".']
     if check:
         rules.append(f'- Before you finish, run the check `{check}`; it must pass.')
     rules += ['- If a decision of the owner is needed, do not guess: answer with status "question" and put the '
@@ -176,11 +178,11 @@ def prompt_for(task, branch, check, reused=False):
     return '\n\n'.join(parts)
 
 
-def run_bounded(argv, cwd, timeout, stdin=None):
+def run_bounded(argv, cwd, timeout, stdin=None, env=None):
     """(exit code, stdout, stderr, timed out); on timeout the whole process group is stopped."""
     proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace',
-                            start_new_session=True)
+                            start_new_session=True, env=env)
     with LIVE_LOCK:
         LIVE.add(proc)
     try:
@@ -340,10 +342,26 @@ def read_result(code, out, err):
     return 'failed', summary or f'the executor answered status {status!r}', None, usage, None
 
 
-def commit_leftovers(task, wt):
-    if git(wt, 'status', '--porcelain'):
-        git(wt, 'add', '-A')
+def commit_leftovers(task, wt, listed=()):
+    """Commits changed tracked files and the new files the executor listed; other untracked files (caches, build
+    output) stay out. Returns the untracked paths left behind."""
+    git(wt, 'add', '-u')
+    root = os.path.realpath(wt) + os.sep
+    for path in listed or ():
+        full = os.path.realpath(os.path.join(wt, str(path)))
+        if full.startswith(root) and os.path.isfile(full):
+            rel = full[len(root):]
+            if not git_ok(wt, 'check-ignore', '-q', '--', rel):
+                git(wt, 'add', '--', rel)
+    if git(wt, 'diff', '--cached', '--name-only'):
         git(wt, 'commit', '-q', '-m', f'T{task["id"]}: {task.get("title") or ""}'.rstrip())
+    return [line[3:] for line in git(wt, 'status', '--porcelain').splitlines() if line.startswith('?? ')]
+
+
+def task_env(task):
+    """The executor's and its checks' environment: AGENTHUB_TASK tells hooks they serve a queued task (no one waits
+    at a terminal for them, so a Stop hook that waits for the user should return at once)."""
+    return dict(os.environ, AGENTHUB_TASK=str(task['id']))
 
 
 def run_executor(task, project, settings):
@@ -371,7 +389,7 @@ def run_executor(task, project, settings):
             claude += [f'--{key}', str(value)]
     argv = [settings.agenthub, 'run', '--session', f'task-{task["id"]}', '--kind', 'agent', '--', *claude]
     try:
-        code, stdout, stderr, timed_out = run_bounded(argv, wt, settings.task_timeout, stdin)
+        code, stdout, stderr, timed_out = run_bounded(argv, wt, settings.task_timeout, stdin, task_env(task))
     except OSError as e:
         write_log(log, f'T{task["id"]} executor', argv, None, '', str(e))
         out.summary = f'cannot start the executor: {e}'
@@ -383,7 +401,10 @@ def run_executor(task, project, settings):
     out.status, out.summary, out.question, out.usage, out.reset_at = read_result(code, stdout or '', stderr or '')
     if out.status == 'done':
         try:
-            commit_leftovers(task, wt)
+            listed = (structured(last_json(stdout or '') or {}) or {}).get('files') or []
+            left = commit_leftovers(task, wt, listed if isinstance(listed, list) else [])
+            if left:
+                out.summary = (out.summary + f'\nNot committed (untracked, not listed): {", ".join(left[:20])}').strip()
             out.files = [f for f in git(wt, 'diff', '--name-only', f'{base}...HEAD').splitlines() if f]
         except GitError as e:
             write_log(log, f'T{task["id"]} commit', [], None, '', str(e))
@@ -398,7 +419,7 @@ def run_check(task, project, settings, worktree):
         return True, ''
     argv = [settings.agenthub, 'run', '--session', f'task-{task["id"]}', '--shell', cmd]
     try:
-        code, stdout, stderr, timed_out = run_bounded(argv, worktree, settings.task_timeout)
+        code, stdout, stderr, timed_out = run_bounded(argv, worktree, settings.task_timeout, env=task_env(task))
     except OSError as e:
         return False, f'cannot start the check: {e}'
     write_log(log_path(task, settings), f'T{task["id"]} check{" (timed out)" if timed_out else ""}',
