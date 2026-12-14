@@ -18,6 +18,7 @@ from types import SimpleNamespace
 
 TICK = 5                     # seconds between two looks at the queue
 LIMIT_PAUSE = 1800           # pause after a usage limit whose reset time is unknown
+LIMIT_MIN_PAUSE = 60         # a reset time already past (clock skew, stale text) still pauses this long
 STOP_GRACE = 60              # on SIGTERM: how long running steps may finish before their tasks go back to the queue
 KILL_WAIT = 20               # then: how long the stopped executors get to exit
 LOG_TAIL = 60                # lines of a failed attempt's log carried into the next attempt's brief
@@ -142,6 +143,7 @@ class Dispatcher:
             self.end(task)
         elif status == 'limit':
             reset = getattr(out, 'reset_at', None) or self.clock() + LIMIT_PAUSE
+            reset = max(float(reset), self.clock() + LIMIT_MIN_PAUSE)   # never a tight loop of limited runs
             self.store.transition(tid, 'running', 'queued')
             self.store.meta_set('paused_until', f'{float(reset):.0f}')
             self.notify('usage limit', f'T{tid} back in the queue; new tasks wait until '

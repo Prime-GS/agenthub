@@ -273,6 +273,12 @@ class OutcomeTest(Base):
         self.step()
         self.assertEqual(self.store.meta_get('paused_until'), f'{self.now + 1800:.0f}')
 
+    def test_limit_with_a_past_reset_still_pauses_a_minute(self):
+        self.add('a')
+        self.runs.by_title['a'] = [outcome('limit', 'usage limit', reset_at=self.now - 3600)]
+        self.step()
+        self.assertEqual(self.store.meta_get('paused_until'), f'{self.now + 60:.0f}')   # no tight loop
+
     def test_shed_requeues_without_attempt(self):
         a = self.add('a')
         self.runs.by_title['a'] = [outcome('shed', 'exit 75'), outcome('done', 'ok')]

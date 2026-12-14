@@ -52,7 +52,7 @@ What each outcome does:
 | executor done, check fails | like failed, with the check's tail |
 | question | `needs_owner`, the question in the inbox |
 | failed, timeout | attempt + 1; while attempts < `max_attempts` (2): back to `queued` with the failure and the log tail appended to the brief; then `failed` and a line in the inbox |
-| usage limit | back to `queued`, attempt not spent; no new task starts until the reset time the executor reported (30 minutes when it gave none) |
+| usage limit | back to `queued`, attempt not spent; no new task starts until the reset time the executor reported (30 minutes when it gave none, at least 1 minute when it is already past) |
 | shed by the hub (exit 75) | back to `queued`, attempt not spent |
 | refused by the hub (exit 69, or 2 for an unknown kind) | `failed`, the dispatcher pauses: the hub config needs a fix |
 | landed | `done` |

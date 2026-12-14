@@ -8,7 +8,8 @@ Status markers (the first one wins; markers after the last "Owner's answer:" are
   STUB:plain <text>               success without structured_output, result = text
   STUB:question <text>            answer question
   STUB:fail <text>                answer failed
-  STUB:limit <epoch>              usage limit error (api_error_status 429)
+  STUB:limit <epoch>              usage limit error (api_error_status 429) until <epoch>; after it the marker is
+                                  skipped and the next status marker acts (the limit has reset)
 STUB:sleep <sec> always applies, before the status. No status marker: done, nothing changed.
 A merger task (title "merge T<n>") ignores the markers: it fetches, rebases onto the ref the prompt names after
 "onto" (else origin/main, else main), keeps both sides of every conflicted line and commits.
@@ -118,7 +119,8 @@ def main(args):
     for name, rest in markers:
         if name == 'sleep':
             time.sleep(float(rest.split()[0]))
-    name, rest = next(((n, r) for n, r in markers if n in STATUSES), ('', ''))
+    live = lambda n, r: n in STATUSES and not (n == 'limit' and r.strip() and time.time() >= float(r.split()[0]))
+    name, rest = next(((n, r) for n, r in markers if live(n, r)), ('', ''))
     code = 0
     if name in ('done', 'conflict', 'dirty'):
         path, text = split(rest)
