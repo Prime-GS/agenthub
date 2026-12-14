@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import threading
 import time
 import types
 import unittest
@@ -279,6 +280,42 @@ class SessionTest(RunnerCase):
     def test_end_session_is_best_effort(self):
         self.settings.agenthub = os.path.join(self.tmp, 'missing')
         runner.end_session(self.task(), self.settings)
+
+
+class CleanupAndStopTest(RunnerCase):
+    def test_landed_worktree_and_branch_are_removed(self):
+        out = self.run_task(self.task(brief='STUB:done a.txt hello'))
+        task = self.task(worktree=out.worktree, branch=out.branch)
+        self.assertTrue(runner.remove_worktree(task, self.project))
+        self.assertFalse(os.path.exists(out.worktree))
+        self.assertEqual(sh(self.repo, 'branch', '--list', out.branch), '')
+
+    def test_a_worktree_the_queue_did_not_make_is_left_alone(self):
+        other = os.path.join(self.tmp, 'elsewhere')
+        sh(self.repo, 'worktree', 'add', '-q', '-b', 'mine', other)
+        self.assertFalse(runner.remove_worktree(self.task(worktree=other, branch='mine'), self.project))
+        self.assertTrue(os.path.isdir(other))
+        self.assertEqual(sh(self.repo, 'branch', '--list', '--format=%(refname:short)', 'mine'), 'mine')
+
+    def test_reused_worktree_tells_the_executor_to_continue(self):
+        out = self.run_task(self.task(brief='STUB:dirty a.txt half'))
+        again = self.run_task(self.task(brief='STUB:done a.txt rest', worktree=out.worktree))
+        self.assertIn('An earlier attempt may have left work', self.log_text(again))
+
+    def test_stop_all_ends_running_commands(self):
+        result = []
+        t = threading.Thread(target=lambda: result.append(runner.run_bounded(['sleep', '30'], self.tmp, 60)))
+        started = time.monotonic()
+        t.start()
+        for _ in range(100):
+            if runner.LIVE:
+                break
+            time.sleep(0.02)
+        self.assertEqual(runner.stop_all(), 1)
+        t.join(10)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual(result[0][0], -15)   # SIGTERM
+        self.assertEqual(runner.LIVE, set())
 
 
 if __name__ == '__main__':

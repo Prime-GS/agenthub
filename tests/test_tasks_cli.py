@@ -111,6 +111,29 @@ class TaskCliTest(unittest.TestCase):
         self.assertEqual(self.store.get(a)['deps'], [first])
         self.assertEqual((self.store.get(b)['title'], self.store.get(b)['priority']), ('B', 1))
 
+    def test_add_from_jsonl_links_parts_by_key(self):
+        def batch(name, *lines):
+            path = os.path.join(self.tmp.name, name)
+            with open(path, 'w') as f:
+                f.writelines(json.dumps(line) + '\n' for line in lines)
+            return self.run_cli('task', 'add', '--from', path)
+        line = lambda title, **kw: dict(project=self.repo, title=title, brief=title.lower(), **kw)
+        code, out, err = batch('parts.jsonl', line('Contract', key='contract'), line('Front', after=['contract']),
+                               line('Back', key='back', after='contract'), line('Glue', after=['contract', 'back']))
+        self.assertEqual(code, 0, err)
+        contract, front, back, glue = map(int, out.split())
+        self.assertEqual([self.store.get(t)['deps'] for t in (contract, front, back, glue)],
+                         [[], [contract], [contract], [contract, back]])
+        for name, lines, why in (
+                ('later.jsonl', [line('A', after=['b']), line('B', key='b')], "got ['b']"),       # earlier lines only
+                ('twice.jsonl', [line('A', key='a'), line('B', key='a')], "key 'a' is used"),
+                ('other.jsonl', [line('A', after=['contract'])], "got ['contract']")):           # keys live in one file
+            code, _, err = batch(name, *lines)
+            self.assertEqual(code, 2, name)
+            self.assertIn(why, err)
+        self.assertEqual(len(self.store.list()), 4)
+        self.assertEqual(self.run_cli('task', 'add', '--project', self.repo, '--title', 'x', '--brief', 'y')[0], 0)
+
     def test_answer_cancel_inbox(self):
         tid = self.add()
         failed = self.add(title='Broken')

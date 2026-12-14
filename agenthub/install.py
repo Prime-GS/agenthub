@@ -31,10 +31,8 @@ def memory_max(cfg):
 
 def tasks_config():
     """The task queue's config file; the queue's service starts only when it exists."""
-    if os.environ.get('AGENTHUB_TASKS_CONFIG'):
-        return os.path.abspath(os.environ['AGENTHUB_TASKS_CONFIG'])
-    base = os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config')
-    return os.path.join(base, 'agenthub', 'tasks.toml')
+    from .tasks.settings import default_path
+    return os.path.abspath(default_path())
 
 
 def tasks_unit(pfx):
@@ -73,7 +71,9 @@ def units(pfx, cfg, python=sys.executable, root=system.ROOT, tasks_toml=None):
         f'[Unit]\nDescription=agenthub: task queue dispatcher\nWants={pfx}.socket\nAfter={pfx}.socket\n'
         f'ConditionPathExists={tasks_toml.replace("%", "%%")}\n\n'
         f'[Service]\nType=simple\nExecStart={unit_quote(python)} -P -m agenthub tasks serve\n{tasks_env}'
-        'Restart=on-failure\nRestartSec=10\nRestartPreventExitStatus=78\nTimeoutStopSec=90\n\n'
+        'Restart=on-failure\nRestartSec=10\nRestartPreventExitStatus=78\n'
+        # SIGTERM to the dispatcher only: it stops its executors itself (60 s grace + 20 s) and queues their tasks
+        'KillMode=mixed\nTimeoutStopSec=120\n\n'
         '[Install]\nWantedBy=default.target\n')
     return out
 

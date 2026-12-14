@@ -12,6 +12,7 @@ import os
 import re
 import signal
 import subprocess
+import threading
 import time
 
 SCHEMA = {'type': 'object',
@@ -26,6 +27,8 @@ EX_USAGE = 2          # agenthub run: unknown kind or pool
 HUB_SAID = re.compile(r'^agenthub: (?:refused|unknown (?:kind|pool))', re.M)   # the client's own words, not the executor's exit
 LIMIT_TEXT = re.compile(r'(usage|rate)[ _-]?limit|limit reached|too many requests', re.I)
 LIMIT_WAIT = 1800
+LIVE = set()                 # executors and checks running now, so a stopping dispatcher can end them
+LIVE_LOCK = threading.Lock()
 GIT_TIMEOUT = 120
 FETCH_TIMEOUT = 300
 KILL_GRACE = 10
@@ -154,7 +157,7 @@ def ensure_worktree(task, project):
 
 # executor
 
-def prompt_for(task, branch, check):
+def prompt_for(task, branch, check, reused=False):
     parts = [f'Task T{task["id"]}: {task.get("title") or ""}'.rstrip()]
     if task.get('brief'):
         parts.append(task['brief'])
@@ -167,7 +170,7 @@ def prompt_for(task, branch, check):
               'question in "question".',
               '- Answer with status "done" and a short summary when the task is complete, or "failed" with the '
               'reason when it cannot be done.']
-    if task.get('attempts'):
+    if task.get('attempts') or reused:
         rules.append('- An earlier attempt may have left work in this worktree; continue from it.')
     parts.append('\n'.join(rules))
     return '\n\n'.join(parts)
@@ -178,6 +181,16 @@ def run_bounded(argv, cwd, timeout, stdin=None):
     proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors='replace',
                             start_new_session=True)
+    with LIVE_LOCK:
+        LIVE.add(proc)
+    try:
+        return bounded(proc, stdin, timeout)
+    finally:
+        with LIVE_LOCK:
+            LIVE.discard(proc)
+
+
+def bounded(proc, stdin, timeout):
     try:
         out, err = proc.communicate(stdin, timeout=timeout)
         return proc.returncode, out, err, False
@@ -198,6 +211,33 @@ def run_bounded(argv, cwd, timeout, stdin=None):
         proc.kill()
         proc.wait()
     return proc.returncode, out, err, True
+
+
+def stop_all():
+    """SIGTERM to the process group of every executor and check still running (the dispatcher is stopping)."""
+    with LIVE_LOCK:
+        procs = list(LIVE)
+    for proc in procs:
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return len(procs)
+
+
+def remove_worktree(task, project):
+    """After the task landed: its worktree and branch go (best effort). Only a worktree this queue made is touched."""
+    wt, branch = task.get('worktree'), task.get('branch')
+    root = os.path.join(os.path.realpath(project.path), '.agenthub', 'worktrees') + os.sep
+    if not wt or not os.path.realpath(wt).startswith(root):
+        return False
+    try:
+        git(project.path, 'worktree', 'remove', '--force', wt)
+        if branch and branch.startswith('agenthub/'):
+            git(project.path, 'branch', '-D', branch)
+    except (GitError, OSError):
+        return False
+    return True
 
 
 def last_json(text):
@@ -308,6 +348,7 @@ def commit_leftovers(task, wt):
 
 def run_executor(task, project, settings):
     log = log_path(task, settings)
+    reused = is_worktree(task.get('worktree'))
     try:
         wt, branch, base = ensure_worktree(task, project)
     except (GitError, OSError) as e:
@@ -315,7 +356,7 @@ def run_executor(task, project, settings):
         return Outcome('failed', f'cannot prepare the worktree: {e}', log=log)
     out = Outcome('failed', branch=branch, worktree=wt, log=log)
     check = task.get('check_cmd') or getattr(project, 'check', None)
-    text = prompt_for(task, branch, check)
+    text = prompt_for(task, branch, check, reused)
     claude = [settings.claude, '-p']
     stdin = None
     if len(text) <= ARGV_PROMPT_MAX:

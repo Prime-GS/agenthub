@@ -19,6 +19,7 @@ from types import SimpleNamespace
 TICK = 5                     # seconds between two looks at the queue
 LIMIT_PAUSE = 1800           # pause after a usage limit whose reset time is unknown
 STOP_GRACE = 60              # on SIGTERM: how long running steps may finish before their tasks go back to the queue
+KILL_WAIT = 20               # then: how long the stopped executors get to exit
 LOG_TAIL = 60                # lines of a failed attempt's log carried into the next attempt's brief
 DIFF_LINES = 400             # lines of another task's diff in a merge brief
 GIT_TIMEOUT = 30
@@ -26,20 +27,25 @@ RACE_RETRIES = 3             # landings lost to a moving base before the owner i
 INBOX_TEXT = 500             # characters of one inbox line's text
 TERMINAL = ('done', 'failed', 'cancelled')
 SHED = re.compile(r'\bexit(?:ed)?(?: code| status)?:? 75\b')
+SPAN = re.compile(r'\b([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})\b')   # the commits a landed task added to the base
 
 
 class Dispatcher:
-    def __init__(self, store, settings, runner=None, checker=None, merger=None, ender=None, clock=time.time):
-        if runner is None or checker is None or ender is None:
+    def __init__(self, store, settings, runner=None, checker=None, merger=None, ender=None, clock=time.time,
+                 stopper=None, cleaner=None):
+        if None in (runner, checker, ender, stopper, cleaner):
             from . import runner as runmod   # imported on use: tests pass fakes and need no executor
             runner = runner or runmod.run_executor
             checker = checker or runmod.run_check
             ender = ender or runmod.end_session
+            stopper = stopper or runmod.stop_all
+            cleaner = cleaner or runmod.remove_worktree
         if merger is None:
             from .merge import merge_task
             merger = merge_task
         self.store, self.settings = store, settings
         self.runner, self.checker, self.merger, self.ender, self.clock = runner, checker, merger, ender, clock
+        self.stopper, self.cleaner = stopper, cleaner
         self.lock = threading.Lock()
         self.busy = {}             # task id -> (step, thread); step 'run' counts against max_running
         self.races = {}            # task id -> landings lost to a moving base
@@ -124,6 +130,9 @@ class Dispatcher:
         status = getattr(out, 'status', 'failed')
         summary = getattr(out, 'summary', '') or ''
         self.note(tid, 'outcome', f'{status}: {first_line(summary)}')
+        if self.stopping.is_set() and status not in ('done', 'question', 'limit'):
+            self.interrupted(task, 'running')   # stopped with the dispatcher: not the task's failure
+            return
         if status == 'done':
             self.checked(task, project, out)
         elif status == 'question':
@@ -156,6 +165,9 @@ class Dispatcher:
             ok, tail = self.checker(task, project, self.settings, worktree)
         except Exception as e:
             ok, tail = False, f'check crashed: {e!r}'
+        if not ok and self.stopping.is_set():
+            self.interrupted(task, 'running')
+            return
         if not ok:
             self.retry(task, 'running', 'check failed', tail or '')
             return
@@ -214,10 +226,13 @@ class Dispatcher:
         status, detail = getattr(out, 'status', 'check_failed'), getattr(out, 'detail', '') or ''
         files = list(getattr(out, 'files', None) or [])
         self.note(tid, 'merge', f'{status}: {detail}')
+        if self.stopping.is_set() and status not in ('merged', 'kept'):
+            return   # stays 'merging': the next start lands it again
         if status == 'merged':
             self.races.pop(tid, None)
             result = dict(task.get('result') or {}, merge=detail)
-            self.store.transition(tid, 'merging', 'done', result=result)
+            if self.store.transition(tid, 'merging', 'done', result=result):
+                self.clean(task, project)
             self.end(task)
         elif status == 'kept':
             question = f'branch {task.get("branch")} is ready: {detail}'
@@ -271,7 +286,7 @@ class Dispatcher:
                 continue
             parts.append(f'## Landed before: T{d["id"]}: {d["title"]}\n\nBrief:\n{d["brief"]}\n\n'
                          f'Summary: {(d.get("result") or {}).get("summary") or "(none)"}\n\n'
-                         f'Changes:\n```\n{changes(project.path, d.get("branch"), sorted(touched & set(d["files"])))}'
+                         f'Changes:\n```\n{changes(project.path, d.get("branch"), sorted(touched & set(d["files"])), (d.get("result") or {}).get("merge"))}'
                          '\n```')
         return '\n\n'.join(parts)
 
@@ -288,6 +303,20 @@ class Dispatcher:
             self.end(task)
         else:
             self.fail(task, frm, summary, attempts=attempts)
+
+    def interrupted(self, task, frm):
+        if self.store.transition(task['id'], frm, 'queued'):
+            self.note(task['id'], 'interrupted', 'the dispatcher stopped while it ran; queued again, no attempt spent')
+        self.end(task)
+
+    def clean(self, task, project):
+        children = [t for t in self.store.list(project=task['project'])
+                    if t.get('kind') == 'merge' and t.get('parent') == task['id']]
+        for t in [task] + children:   # a merge task works in its parent's worktree; once landed nothing needs it
+            try:
+                self.cleaner(t, project)
+            except Exception as e:
+                self.note(task['id'], 'error', f'removing the worktree failed: {e!r}')
 
     def fail(self, task, frm, reason, **fields):
         tid = task['id']
@@ -369,10 +398,17 @@ class Dispatcher:
         finally:
             os.close(fd)
 
-    def shutdown(self, grace):
-        """Let running steps finish for `grace` seconds; tasks still running then go back to the queue."""
+    def shutdown(self, grace, kill_wait=KILL_WAIT):
+        """Let running steps finish for `grace` seconds, then stop the executors and checks still running; their
+        tasks go back to the queue without spending an attempt."""
         self.stopping.set()
         if self.wait(grace):
+            return
+        try:
+            self.stopper()
+        except Exception:
+            traceback.print_exc()
+        if self.wait(kill_wait):
             return
         with self.lock:
             left = [(tid, step) for tid, (step, _) in self.busy.items()]
@@ -402,21 +438,27 @@ def notify(state_dir, title, text, clock=time.time):
         pass
 
 
-def changes(repo, branch, files):
-    """`git show --stat` of a landed task's branch and its diff of `files`, at most DIFF_LINES lines."""
-    if not branch or branch.startswith('-'):
+def changes(repo, branch, files, landed=None):
+    """The commits a landed task added (`old..new` from its landing, else its branch tip) with their diff of
+    `files`, at most DIFF_LINES lines."""
+    span = SPAN.search(landed or '')
+    if span:
+        rev, log_cmd, diff_cmd = f'{span[1]}..{span[2]}', ['log', '--stat', '--format=commit %H%n%s'], ['diff']
+    elif branch and not branch.startswith('-'):
+        rev, log_cmd, diff_cmd = branch, ['show', '--stat', '--format=commit %H%n%s'], ['show', '--format=']
+    else:
         return '(no branch recorded)'
     try:
-        stat = subprocess.run(['git', '-C', repo, 'show', '--stat', '--format=commit %H%n%s', branch, '--'],
+        stat = subprocess.run(['git', '-C', repo, *log_cmd, rev, '--'],
                               capture_output=True, text=True, errors='replace', timeout=GIT_TIMEOUT,
                               stdin=subprocess.DEVNULL)
-        diff = subprocess.run(['git', '-C', repo, 'show', '--format=', branch, '--', *files],
+        diff = subprocess.run(['git', '-C', repo, *diff_cmd, rev, '--', *files],
                               capture_output=True, text=True, errors='replace', timeout=GIT_TIMEOUT,
                               stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired) as e:
-        return f'(git show {branch} failed: {e})'
+        return f'(git {rev} failed: {e})'
     if stat.returncode != 0:
-        return f'(branch {branch} not found: {first_line(stat.stderr)})'
+        return f'({rev} not found: {first_line(stat.stderr)})'
     lines = (stat.stdout.rstrip('\n') + '\n\n' + diff.stdout).splitlines()
     if len(lines) > DIFF_LINES:
         lines = lines[:DIFF_LINES] + [f'… {len(lines) - DIFF_LINES} more lines']

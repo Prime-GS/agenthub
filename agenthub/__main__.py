@@ -108,7 +108,8 @@ def task_parsers(sub):
     tasks.add_argument('action', choices=('serve',), help='serve: run the dispatcher in the foreground')
 
 
-TASK_KEYS = ('project', 'title', 'brief', 'brief_file', 'check', 'after', 'agent', 'model', 'effort', 'priority')
+TASK_KEYS = ('project', 'title', 'brief', 'brief_file', 'check', 'after', 'agent', 'model', 'effort', 'priority',
+             'key')   # key: a name later lines of the same --from file use in `after`
 
 
 class TaskInputError(Exception):
@@ -136,25 +137,36 @@ def task_main(args):
         return 130
 
 
-def parse_after(value, where):
+def parse_after(value, where, names=None):
+    """Task ids; in a --from file also ('key', name) for a task an earlier line of the same file adds."""
     if value is None or value == '':
         return []
     items = value.split(',') if isinstance(value, str) else value if isinstance(value, list) else [value]
-    try:
-        deps = [int(str(item).strip()) for item in items if not isinstance(item, bool)]
-    except ValueError:
-        deps = None
-    if deps is None or len(deps) != len(items):
-        raise TaskInputError(f'{where}after: expected task ids like 3,4, got {value!r}')
+    deps = []
+    for item in items:
+        text = str(item).strip()
+        if isinstance(item, bool):
+            break
+        if isinstance(item, int) or text.isdigit():
+            deps.append(int(text))
+        elif names is not None and text in names:
+            deps.append(('key', text))
+        else:
+            break
+    if len(deps) != len(items):
+        known = ' or keys of earlier lines' if names is not None else ''
+        raise TaskInputError(f'{where}after: expected task ids like 3,4{known}, got {value!r}')
     return deps
 
 
-def task_fields(store, settings, spec, where='', base_dir='.'):
+def task_fields(store, settings, spec, where='', base_dir='.', names=None):
     """Store fields for one task from CLI options or a JSONL object; raises TaskInputError before anything is added."""
     unknown = sorted(k for k in spec if k not in TASK_KEYS)
     if unknown:
         raise TaskInputError(f'{where}unknown key {unknown[0]!r}, expected {", ".join(TASK_KEYS)}')
-    for key in ('project', 'title', 'brief', 'brief_file', 'check', 'agent', 'model', 'effort'):
+    if spec.get('key') is not None and names is None:
+        raise TaskInputError(f'{where}key: only lines of a --from file have keys')
+    for key in ('project', 'title', 'brief', 'brief_file', 'check', 'agent', 'model', 'effort', 'key'):
         if spec.get(key) is not None and not isinstance(spec[key], str):
             raise TaskInputError(f'{where}{key}: expected a string, got {spec[key]!r}')
     for key in ('project', 'title'):
@@ -179,9 +191,9 @@ def task_fields(store, settings, spec, where='', base_dir='.'):
         project = settings.project_for(folder)
     except Exception as e:
         raise TaskInputError(f'{where}{e}') from e
-    deps = parse_after(spec.get('after'), where)
+    deps = parse_after(spec.get('after'), where, names)
     for dep in deps:
-        if store.get(dep) is None:
+        if isinstance(dep, int) and store.get(dep) is None:
             raise TaskInputError(f'{where}after: no task {dep}')
     priority = spec.get('priority')
     if priority is None:
@@ -204,8 +216,14 @@ def task_add(store, settings, args):
         if given:
             raise TaskInputError(f'task add --from takes no other options (got --{given[0].replace("_", "-")})')
         batch = read_batch(store, settings, args.batch)
+    ids = {}
     for fields in batch:
-        print(store.add(**fields))
+        key = fields.pop('key', None)
+        fields['deps'] = [ids[dep[1]] if isinstance(dep, tuple) else dep for dep in fields['deps']]
+        tid = store.add(**fields)
+        if key is not None:
+            ids[key] = tid
+        print(tid)
     return 0
 
 
@@ -217,7 +235,7 @@ def read_batch(store, settings, path):
     except (OSError, UnicodeDecodeError) as e:
         raise TaskInputError(f'{path}: {getattr(e, "strerror", None) or e}') from e
     base_dir = os.path.dirname(os.path.abspath(path))
-    batch = []
+    batch, names = [], set()
     for n, line in enumerate(lines, 1):
         if not line.strip():
             continue
@@ -228,7 +246,14 @@ def read_batch(store, settings, path):
             raise TaskInputError(f'{where}not JSON: {e.msg}') from e
         if not isinstance(spec, dict):
             raise TaskInputError(f'{where}expected a JSON object')
-        batch.append(task_fields(store, settings, spec, where, base_dir))
+        fields = task_fields(store, settings, spec, where, base_dir, names)
+        key = spec.get('key')
+        if key is not None:
+            if key in names:
+                raise TaskInputError(f'{where}key {key!r} is used by an earlier line')
+            names.add(key)
+            fields['key'] = key
+        batch.append(fields)
     if not batch:
         raise TaskInputError(f'{path}: no tasks')
     return batch

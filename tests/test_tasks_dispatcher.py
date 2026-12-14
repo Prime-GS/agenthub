@@ -143,11 +143,12 @@ class Base(unittest.TestCase):
                                              worktree=f'/wt/T{t["id"]}', files=['a.py']))
         self.checks = Script((True, 'ok'))
         self.merges = Script(SimpleNamespace(status='merged', detail='origin/main abc', files=[]))
-        self.ended = []
+        self.ended, self.cleaned = [], []
         self.d = Dispatcher(self.store, self.settings, runner=lambda t, p, s: self.runs.pick(t),
                             checker=lambda t, p, s, wt: self.checks.pick(t),
                             merger=lambda t, p, s: self.merges.pick(t),
-                            ender=lambda t, s: self.ended.append(t['id']), clock=lambda: self.now)
+                            ender=lambda t, s: self.ended.append(t['id']), clock=lambda: self.now,
+                            stopper=lambda: 0, cleaner=lambda t, p: self.cleaned.append(t['id']))
 
     def add(self, title, **f):
         return self.store.add(project='/work/app', title=title, brief=f'do {title}', **f)
@@ -411,6 +412,26 @@ class ConflictTest(Base):
         self.assertEqual(self.merges.calls.count(m['id']), 0)   # a merge task is not landed itself
         self.step()
         self.assertEqual(self.state(second), 'done')
+        self.assertEqual(sorted(self.cleaned), [first, second, m['id']])   # landed: worktrees go, merger's too
+
+    def test_brief_shows_every_commit_a_landed_task_added(self):
+        self.repo = os.path.join(self.dir, 'repo')
+        os.makedirs(self.repo)
+        self.git('init', '-q', '-b', 'main')
+        path = os.path.join(self.repo, 'a.py')
+        for n, text in enumerate(('x = 1\n', 'x = 1\ny = 2\n', 'x = 1\ny = 2\nz = 3\n')):
+            with open(path, 'w') as f:
+                f.write(text)
+            self.git('add', 'a.py')
+            self.git('commit', '-qm', f'commit {n}')
+        rev = lambda r: subprocess.run(['git', 'rev-parse', r], cwd=self.repo, capture_output=True,
+                                       text=True).stdout.strip()
+        text = dmod.changes(self.repo, 'agenthub/T1-gone', ['a.py'], f'origin/main {rev("HEAD~2")}..{rev("HEAD")}')
+        self.assertIn('commit 1', text)
+        self.assertIn('commit 2', text)
+        self.assertIn('+y = 2', text)
+        self.assertIn('+z = 3', text)
+        self.assertNotIn('commit 0', text)
 
     def test_failed_merge_task_fails_original(self):
         a = self.add('a')
@@ -461,13 +482,27 @@ class DaemonTest(Base):
     def test_shutdown_requeues_what_does_not_finish(self):
         a = self.add('a')
         self.runs.gate = threading.Event()
+        stopped = []
+        self.d.stopper = lambda: stopped.append('executors')
         self.d.tick()
-        self.d.shutdown(0.05)
+        self.d.shutdown(0.05, kill_wait=0.05)
+        self.assertEqual(stopped, ['executors'])   # what outlives the grace is stopped, not left running
         self.assertEqual((self.state(a), self.store.get(a)['attempts']), ('queued', 0))
         self.runs.gate.set()   # the late outcome finds the task gone from 'running' and changes nothing
         self.assertTrue(self.d.wait(5))
         self.assertEqual(self.state(a), 'queued')
         self.assertEqual(self.merges.calls, [])
+
+    def test_executor_stopped_with_the_dispatcher_queues_again_without_attempt(self):
+        a = self.add('a')
+        self.runs.gate = threading.Event()
+        self.runs.by_title['a'] = [outcome('failed', 'killed by SIGTERM')]
+        self.d.tick()
+        self.d.stopping.set()
+        self.runs.gate.set()
+        self.assertTrue(self.d.wait(5))
+        self.assertEqual((self.state(a), self.store.get(a)['attempts']), ('queued', 0))
+        self.assertIn('interrupted', [w for i, w, _ in self.store.log if i == a])
 
     def test_stopping_takes_nothing_new(self):
         self.add('a')

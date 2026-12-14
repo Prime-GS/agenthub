@@ -98,10 +98,11 @@ class MergeTest(unittest.TestCase):
     def test_push_clean_merges_and_advances_remote(self):
         self.project.check = 'test -f b.txt'
         t = self.task(1, {'b.txt': 'b\n'})
+        before = self.remote_main()
         out = merge_task(t, self.project, self.settings)
         self.assertEqual(out.status, 'merged', out.detail)
         head = self.remote_main()
-        self.assertEqual(out.detail, f'origin/main {head}')
+        self.assertEqual(out.detail, f'origin/main {before}..{head}')
         self.assertEqual(self.remote_file('b.txt'), 'b')
 
     def test_same_line_second_task_conflicts_and_worktree_is_clean(self):

@@ -9,7 +9,7 @@ result is checked, landed by the project's rule, and anything that needs the own
 
 | Part | Role |
 |---|---|
-| `agenthub task …` | The CLI: `add` (one task, or a batch with `--from FILE.jsonl`, one JSON object per line), `ls`, `show`, `cancel`, `answer`, `inbox`, `pause`, `resume`. It writes to the queue's SQLite database (WAL) directly; there is no socket. |
+| `agenthub task …` | The CLI: `add` (one task, or a batch with `--from FILE.jsonl`, one JSON object per line), `ls`, `show`, `cancel`, `answer`, `inbox`, `pause`, `resume`. It writes to the queue's SQLite database (WAL) directly; there is no socket. In a batch a line may carry `"key": "name"`, and a later line of the same file may name it in `after` next to task ids, so the parts of one big task go in at once: `{"key": "api", …}`, then `{"after": ["api"], …}`. |
 | `agenthub tasks serve` | The dispatcher, one per machine (a `flock` on `<state_dir>/dispatcher.lock`; a second one exits with status 78 and a message). |
 | `agenthub-tasks.service` | Runs the dispatcher. `agenthub install` writes and enables it, and starts it only when the tasks config exists (`ConditionPathExists=` keeps it off at boot otherwise); `agenthub uninstall` removes it. |
 
@@ -40,7 +40,9 @@ Every 5 seconds the dispatcher looks at the queue. Unless it is paused, it start
 3. **Landing** (`merging`), one at a time per repository: by the project's `mode`.
    - `branch` (default): the branch stays; the task goes to `needs_owner` with the question
      "branch `<branch>` is ready: …". Answering puts it back in the queue.
-   - `push`: rebase onto `<remote>/<base>`, run the project check, push `HEAD` to the base.
+   - `push`: rebase onto `<remote>/<base>`, run the project check, push `HEAD` to the base. A landed task keeps
+     the range of commits it added (`<remote>/<base> <old>..<new>` in its result); its worktree and branch, and
+     those of its merge tasks, are removed.
 
 What each outcome does:
 
@@ -64,7 +66,7 @@ What each outcome does:
 When the rebase conflicts, the dispatcher adds a task of kind `merge` (`parent` = the task, same project, same
 worktree and branch, title `merge T<id>`). Its brief holds the task's brief and summary and, for every task of
 the same project that already landed and touched the conflicting files, that task's title, brief, summary and
-`git show --stat` plus its diff of those files (at most 400 lines), with the instruction: rebase onto the base,
+the commits it added (`git log --stat` of its landed range) plus their diff of those files (at most 400 lines), with the instruction: rebase onto the base,
 resolve every conflict so the specs of both tasks hold, run the checks, commit. It goes through the queue like
 any task. When it is done the original task is landed again; when it fails, the original fails too. A conflict
 that comes back after `max_attempts` merge tasks fails the original.
@@ -84,8 +86,12 @@ that comes back after `max_attempts` merge tasks fails the original.
 ## Restarts
 
 On start the dispatcher puts tasks left in `running` back to `queued` without spending an attempt; the worktree
-is reused. Tasks in `merging` stay there and are landed again (or keep waiting for their merge task). On
-`SIGTERM` running steps get 60 seconds to finish; tasks still running then go back to `queued`.
+is reused, and the executor is told an earlier attempt may have left work there. Tasks in `merging` stay there
+and are landed again (or keep waiting for their merge task). On `SIGTERM` running steps get 60 seconds to finish;
+then the dispatcher sends `SIGTERM` to the executors and checks still running and gives them 20 seconds. A task
+whose step ended because of the stop goes back to `queued` (a landing stays `merging`) without spending an
+attempt. The unit uses `KillMode=mixed` and `TimeoutStopSec=120`, so systemd signals only the dispatcher and
+leaves the stopping of the executors to it.
 
 ## Config: `~/.config/agenthub/tasks.toml`
 

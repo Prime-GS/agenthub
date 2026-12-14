@@ -60,6 +60,7 @@ def land(task, project, settings, wt):
     ref = f'{project.remote}/{project.base}'
     for attempt in (1, 2):
         git(wt, 'fetch', project.remote, project.base, timeout=GIT_TIMEOUT)
+        onto = git(wt, 'rev-parse', ref).stdout.strip()
         res = git(wt, 'rebase', ref, check=False)
         if res.returncode != 0:
             files = git(wt, 'diff', '--name-only', '--diff-filter=U').stdout.split()
@@ -75,7 +76,7 @@ def land(task, project, settings, wt):
                    check=False, timeout=GIT_TIMEOUT)
         if push.returncode == 0:
             head = git(wt, 'rev-parse', 'HEAD').stdout.strip()
-            return MergeOutcome('merged', f'{ref} {head}')
+            return MergeOutcome('merged', f'{ref} {onto}..{head}')   # the task's commits, as they landed
         if not rejected_as_stale(push.stdout + push.stderr):
             raise GitError(f'git push to {ref} failed:\n{tail(push.stdout + push.stderr)}')
     return MergeOutcome('conflict', f'{ref} moved again while landing; push rejected twice')
