@@ -10,6 +10,8 @@ Status markers (the first one wins; markers after the last "Owner's answer:" are
   STUB:fail <text>                answer failed
   STUB:limit <epoch>              usage limit error (api_error_status 429)
 STUB:sleep <sec> always applies, before the status. No status marker: done, nothing changed.
+A merger task (title "merge T<n>") ignores the markers: it fetches, rebases onto the ref the prompt names after
+"onto" (else origin/main, else main), keeps both sides of every conflicted line and commits.
 The argv and the prompt go to stderr, so the runner's log shows what the executor got.
 """
 import json
@@ -22,6 +24,8 @@ import time
 STATUSES = ('done', 'conflict', 'dirty', 'plain', 'question', 'fail', 'limit')
 MARKER = re.compile(r'STUB:(\w+)(?:[ \t]+([^\n]*))?')
 ANSWER = "Owner's answer:"
+MERGER = re.compile(r'^Task T\d+: merge T\d+')
+ONTO = re.compile(r'\bonto `?([\w./-]+?)`?(?=[\s.,;:)]|$)')
 
 
 def prompt_of(args):
@@ -53,6 +57,40 @@ def write(path, text, first_line):
         f.write('\n'.join(lines) + '\n')
 
 
+def both_sides(path):
+    keep = []
+    for line in open(path, encoding='utf-8').read().splitlines():
+        if not line.startswith(('<<<<<<< ', '=======', '>>>>>>> ', '||||||| ')) and line != '=======':
+            keep.append(line)
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write('\n'.join(keep) + '\n')
+
+
+def resolve(prompt):
+    found = ONTO.search(prompt)
+    refs = [found.group(1)] if found else []
+    refs += ['origin/main', 'main']
+    subprocess.run(['git', 'fetch', '-q', 'origin'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    onto = next(r for r in refs if subprocess.run(['git', 'rev-parse', '-q', '--verify', r],
+                                                  stdout=subprocess.DEVNULL).returncode == 0)
+    files = set()
+    rebase = subprocess.run(['git', '-c', 'user.name=stub', '-c', 'user.email=stub@example.invalid', 'rebase', onto],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    while rebase.returncode != 0:
+        unmerged = subprocess.run(['git', 'diff', '--name-only', '--diff-filter=U'], capture_output=True,
+                                  text=True).stdout.split()
+        if not unmerged:
+            return result('failed', f'rebase onto {onto} stopped without conflicts')
+        for path in unmerged:
+            both_sides(path)
+            git('add', '--', path)
+            files.add(path)
+        rebase = subprocess.run(['git', '-c', 'user.name=stub', '-c', 'user.email=stub@example.invalid', '-c',
+                                 'core.editor=true', 'rebase', '--continue'],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    return result('done', f'rebased onto {onto}, kept both sides', files=sorted(files))
+
+
 def result(status=None, summary='', question=None, files=None, **extra):
     res = {'type': 'result', 'subtype': 'success', 'is_error': False, 'result': summary, 'session_id': 'stub',
            'total_cost_usd': 0.01, 'usage': {'input_tokens': 10, 'output_tokens': 5}}
@@ -71,6 +109,9 @@ def main(args):
     prompt = prompt_of(args)
     print('stub claude argv: ' + json.dumps(args[:1] + [a for a in args[1:] if a != prompt]), file=sys.stderr)
     print('stub claude prompt:\n' + prompt, file=sys.stderr)
+    if MERGER.match(prompt):
+        print(json.dumps(resolve(prompt)))
+        return 0
     markers = MARKER.findall(prompt)
     if ANSWER in prompt:
         markers = MARKER.findall(prompt.rsplit(ANSWER, 1)[1]) + markers
