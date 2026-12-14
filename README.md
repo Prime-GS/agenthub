@@ -54,6 +54,12 @@ admission and a live picture of the machine on Linux.
 6. **It never runs commands itself.** The client runs the command in the caller's own context; the hub only
    grants, observes and stops scopes it was told about.
 
+**Task queue (M6, in progress).** `agenthub tasks serve` works through a queue of tasks from several
+repositories: each gets its own git worktree and a `claude -p` executor that runs through the hub like any heavy
+command, then a check and landing by the project's rule (keep the branch, or rebase and push). A rebase conflict
+goes to a third executor that reads both tasks' specs; questions, failures and usage limits go to the owner's
+inbox. See [docs/tasks.md](docs/tasks.md).
+
 ## Principles
 
 - Kernel mechanisms first (cgroup v2 weights, memory protection, PSI); user space only decides admission.
@@ -71,6 +77,7 @@ admission and a live picture of the machine on Linux.
 | [docs/protocol.md](docs/protocol.md) | The socket protocol between clients and the hub |
 | [docs/claude-code.md](docs/claude-code.md) | Claude Code integration: hooks, command rewriting, status line, permissions |
 | [docs/other-agents.md](docs/other-agents.md) | Codex CLI, terminals and MCP clients: `agenthub wrap` with its shims, `agenthub mcp` |
+| [docs/tasks.md](docs/tasks.md) | The task queue: states, CLI, `tasks.toml`, landing, conflicts, pauses, the owner's inbox |
 | [docs/prior-art.md](docs/prior-art.md) | Existing tools and issues, and why none of them covers this |
 | [docs/roadmap.md](docs/roadmap.md) | Milestones and open questions |
 

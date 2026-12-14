@@ -8,6 +8,7 @@
 | **M3 — Claude Code plugin** (done) | SessionStart/PreToolUse/SessionEnd/PostToolUse hooks, waiting in the hook, status line | Several real sessions run builds and tests through the hub without any instruction in `CLAUDE.md` |
 | **M4 — other agents** (done) | MCP server for agents without hooks, wrapper for Codex CLI and plain terminals | A non-Claude agent shares the same queue |
 | **M5 — optional root extras** (built; the effect needs the owner's root step) | io controller delegation for `IOWeight`, desktop memory protection: `agenthub root-extras` prints the script, `agenthub install` reports what is in place | Disk-heavy runs stop starving the desktop |
+| **M6 — task queue** (in progress) | `agenthub task …` and the `agenthub tasks serve` daemon: tasks of several repositories in one queue, each a `claude -p` executor in its own worktree through the hub, checked and landed by the project's mode, conflicts to a merge task, questions and limits to the owner's inbox — [tasks.md](tasks.md) | A queue of tasks from three test repositories runs to the end with a stub executor (conflict, question, limit included), one real `claude -p` task lands, and under memory pressure executors wait in the hub instead of failing |
 
 ## Open questions
 
