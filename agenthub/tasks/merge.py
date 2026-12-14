@@ -2,13 +2,15 @@
 
 'branch' keeps the branch for the owner; 'push' rebases the task worktree onto the remote base, runs the project
 check through the hub and pushes HEAD to the base. A rebase conflict is aborted and reported with its files, so a
-merger worker can resolve it in the same worktree and the landing can run again."""
+merge task can resolve it in the same worktree and the landing can run again. Only a queue worktree (the top of a git
+worktree) is landed: never a folder inside the owner's checkout."""
 import fcntl
 import hashlib
 import os
-import signal
 import subprocess
 from dataclasses import dataclass, field
+
+from agenthub.tasks import runner
 
 GIT_TIMEOUT = 300       # fetch and push go over the network: never wait on them forever
 TAIL_LINES = 40
@@ -27,8 +29,13 @@ class GitError(Exception):
 
 def merge_task(task, project, settings):
     with repo_lock(settings.state_dir, project.path):
-        wt = task['worktree']
-        abort_leftover_rebase(wt)
+        wt = task.get('worktree')
+        if not runner.is_worktree(wt):
+            return MergeOutcome('check_failed', f'not a queue worktree: {wt}')
+        try:
+            runner.abort_leftover_rebase(wt)
+        except runner.GitError as e:
+            return MergeOutcome('check_failed', str(e))
         if project.mode == 'branch':
             return kept(task, project, wt)
         if project.mode != 'push':
@@ -69,7 +76,7 @@ def land(task, project, settings, wt):
                 raise GitError(f'git rebase {ref} failed in {wt}:\n{tail(res.stdout + res.stderr)}')
             return MergeOutcome('conflict', f'rebase onto {ref} conflicts in {len(files)} file(s)', files)
         if project.check:
-            ok, out = run_check(task, project.check, settings, wt)
+            ok, out = runner.run_check(task, project, settings, wt, cmd=project.check)
             if not ok:
                 return MergeOutcome('check_failed', out)
         push = git(wt, 'push', '--porcelain', project.remote, f'HEAD:refs/heads/{project.base}',
@@ -86,21 +93,6 @@ def rejected_as_stale(out):
     return '[rejected]' in out and ('non-fast-forward' in out or 'fetch first' in out)
 
 
-def run_check(task, cmd, settings, wt):
-    argv = [settings.agenthub, 'run', '--session', f'task-{task["id"]}', '--shell', cmd]
-    proc = subprocess.Popen(argv, cwd=wt, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors='replace', start_new_session=True)
-    try:
-        out, _ = proc.communicate(timeout=settings.task_timeout)
-    except subprocess.TimeoutExpired:
-        os.killpg(proc.pid, signal.SIGKILL)
-        out, _ = proc.communicate()
-        return False, f'check timed out after {settings.task_timeout}s: {cmd}\n{tail(out)}'
-    if proc.returncode != 0:
-        return False, f'check exited {proc.returncode}: {cmd}\n{tail(out)}'
-    return True, tail(out)
-
-
 def kept(task, project, wt):
     branch = task.get('branch') or git(wt, 'rev-parse', '--abbrev-ref', 'HEAD').stdout.strip()
     base = f'{project.remote}/{project.base}'
@@ -110,15 +102,6 @@ def kept(task, project, wt):
     n = len(log.splitlines()) if log else 0
     detail = f'branch {branch} kept for the owner: {n} commit(s) ahead of {base}'
     return MergeOutcome('kept', detail + (f'\n{log}' if log else ''))
-
-
-def abort_leftover_rebase(wt):
-    """A crash in the middle of an earlier landing leaves the worktree mid-rebase; nothing can run on top of it."""
-    for name in ('rebase-merge', 'rebase-apply'):
-        path = git(wt, 'rev-parse', '--git-path', name).stdout.strip()
-        if os.path.isdir(os.path.join(wt, path)):
-            git(wt, 'rebase', '--abort', check=False)
-            return
 
 
 def git(wt, *args, check=True, timeout=60):

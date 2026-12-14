@@ -10,6 +10,7 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
+from agenthub.tasks import runner
 from agenthub.tasks.merge import merge_task, repo_lock
 
 STUB_HUB = """#!/bin/bash
@@ -128,6 +129,36 @@ class MergeTest(unittest.TestCase):
         self.assertIn('line 100', out.detail)
         self.assertIn('line 61', out.detail)
         self.assertNotIn('line 60\n', out.detail)
+        self.assertEqual(self.remote_main(), before)
+
+    def test_landing_check_is_a_live_logged_task_step(self):
+        self.project.check = 'test "$AGENTHUB_TASK" = 1 && sleep 1'
+        t = self.task(1, {'b.txt': 'b\n'})
+        result, seen = [], set()
+        th = threading.Thread(target=lambda: result.append(merge_task(t, self.project, self.settings)))
+        th.start()
+        while th.is_alive():
+            seen.update(runner.LIVE.values())
+            time.sleep(0.02)
+        th.join()
+        self.assertEqual(result[0].status, 'merged', result[0].detail)
+        self.assertIn(1, seen)
+        with open(os.path.join(self.settings.state_dir, 'logs', 'T1.log')) as f:
+            self.assertIn('T1 check', f.read())
+
+    def test_a_folder_that_is_not_a_queue_worktree_is_refused(self):
+        before = self.remote_main()
+        plain = os.path.join(self.repo, 'sub')
+        os.makedirs(plain)
+        self.write(plain, 'x.txt', 'owner work\n')
+        t = {'id': 1, 'title': 'task 1', 'branch': 'main', 'worktree': plain, 'check_cmd': None}
+        for mode in ('push', 'branch'):
+            with self.subTest(mode=mode):
+                self.project.mode = mode
+                out = merge_task(t, self.project, self.settings)
+                self.assertEqual(out.status, 'check_failed')
+                self.assertIn('not a queue worktree', out.detail)
+        self.assertEqual(sh(self.repo, 'status', '--porcelain'), '?? sub/')
         self.assertEqual(self.remote_main(), before)
 
     def test_check_timeout(self):
