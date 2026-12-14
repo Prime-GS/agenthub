@@ -11,6 +11,7 @@ import unittest
 from unittest import mock
 
 from agenthub.tasks import runner
+from agenthub.tasks.dispatcher import SHED
 
 STUBS = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'stubs')
 CLAUDE = os.path.join(STUBS, 'claude')
@@ -122,6 +123,17 @@ class WorktreeTest(RunnerCase):
         self.assertTrue(os.path.exists(os.path.join(out.worktree, 'remote.txt')))
         self.assertEqual(out.files, ['a.txt'])   # diffed against origin/main, not the older local main
 
+    def test_a_plain_folder_inside_the_repo_is_not_a_worktree(self):
+        plain = os.path.join(self.repo, 'docs')
+        os.makedirs(plain)
+        self.assertFalse(runner.is_worktree(plain))
+        self.assertFalse(runner.is_worktree(os.path.join(self.tmp, 'missing')))
+        out = self.run_task(self.task(brief='STUB:done a.txt hello', worktree=plain))
+        self.assertEqual(out.worktree, os.path.join(self.repo, '.agenthub', 'worktrees', 'T1'))
+        self.assertTrue(runner.is_worktree(out.worktree))
+        self.assertFalse(os.path.exists(os.path.join(plain, 'a.txt')))
+        self.assertEqual(sh(self.repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
+
     def test_not_a_repo_fails_without_running(self):
         self.project.path = os.path.join(self.tmp, 'nowhere')
         os.makedirs(self.project.path)
@@ -137,8 +149,8 @@ class ExecutorTest(RunnerCase):
         out = self.run_task(self.task(brief='STUB:done a.txt hi', model='opus', agent='coder'))
         self.assertEqual(out.status, 'done')
         call = self.hub_calls()[0]
-        self.assertEqual(call[:6], ['run', '--session', 'task-1', '--kind', 'agent', '--'])
-        claude = call[6:]
+        self.assertEqual(call[:8], ['run', '--session', 'task-1', '--kind', 'agent', '--wait', '30s', '--'])
+        claude = call[8:]
         self.assertEqual(claude[:2], [CLAUDE, '-p'])
         for flag in (['--output-format', 'json'], ['--permission-mode', 'bypassPermissions'], ['--model', 'opus'],
                      ['--effort', 'high'], ['--agent', 'coder']):
@@ -213,7 +225,7 @@ class ExecutorTest(RunnerCase):
         brief = 'STUB:done a.txt long\n' + 'x' * (runner.ARGV_PROMPT_MAX + 10)
         out = self.run_task(self.task(brief=brief))
         self.assertEqual(out.status, 'done')
-        self.assertEqual(self.hub_calls()[0][6:9], [CLAUDE, '-p', '--output-format'])
+        self.assertEqual(self.hub_calls()[0][8:11], [CLAUDE, '-p', '--output-format'])
 
 
 class ParseTest(unittest.TestCase):
@@ -237,6 +249,14 @@ class ParseTest(unittest.TestCase):
                'structured_output': {'status': 'done', 'summary': 'added a rate limit'}}
         self.assertEqual(runner.read_result(0, json.dumps(res), '')[0], 'done')
 
+    def test_error_subtype_mentioning_a_rate_limit_is_a_failure(self):
+        res = {'is_error': True, 'subtype': 'error_max_turns', 'result': 'stopped while adding a rate limit'}
+        self.assertFalse(runner.is_limit(res))
+        self.assertEqual(runner.read_result(1, json.dumps(res), '')[0], 'failed')
+        self.assertTrue(runner.is_limit({'is_error': False, 'subtype': 'error_during_execution',
+                                         'api_error_status': 429}))
+        self.assertFalse(runner.is_limit({'is_error': False, 'subtype': 'success', 'result': 'usage limit reached'}))
+
     def test_error_without_structured_output_fails(self):
         res = {'is_error': True, 'subtype': 'error_max_turns', 'result': ''}
         status, summary, *_ = runner.read_result(1, json.dumps(res), '')
@@ -256,20 +276,34 @@ class CheckTest(RunnerCase):
         self.project.check = 'exit 1'
         ok, tail = runner.run_check(self.task(check_cmd='cat a.txt'), self.project, self.settings, self.wt)
         self.assertEqual((ok, tail), (True, 'hi'))
-        self.assertEqual(self.hub_calls()[-1], ['run', '--session', 'task-1', '--shell', 'cat a.txt'])
+        self.assertEqual(self.hub_calls()[-1], ['run', '--session', 'task-1', '--wait', '30s', '--shell', 'cat a.txt'])
+
+    def test_given_command_beats_the_task_check(self):
+        ok, tail = runner.run_check(self.task(check_cmd='exit 1'), self.project, self.settings, self.wt,
+                                    cmd='cat a.txt')
+        self.assertEqual((ok, tail), (True, 'hi'))
+
+    def test_check_shed_by_the_hub_reads_as_shed(self):
+        with mock.patch.dict(os.environ, {'STUB_AGENTHUB_EXIT': '75'}):
+            ok, tail = runner.run_check(self.task(check_cmd='true'), self.project, self.settings, self.wt)
+        self.assertFalse(ok)
+        self.assertTrue(tail.startswith('check exited 75: true'))
+        self.assertRegex(tail, SHED)
 
     def test_failing_check_returns_the_last_lines(self):
         self.project.check = 'seq 1 100; echo broken >&2; exit 3'
         ok, tail = runner.run_check(self.task(), self.project, self.settings, self.wt)
         self.assertFalse(ok)
         lines = tail.splitlines()
-        self.assertEqual((len(lines), lines[0], lines[-1]), (40, '62', 'broken'))
+        self.assertEqual((len(lines), lines[0], lines[1], lines[-1]),
+                         (41, 'check exited 3: seq 1 100; echo broken >&2; exit 3', '62', 'broken'))
+        self.assertNotRegex(tail, SHED)
 
     def test_check_timeout(self):
         self.settings.task_timeout = 1
         ok, tail = runner.run_check(self.task(check_cmd='sleep 20'), self.project, self.settings, self.wt)
         self.assertFalse(ok)
-        self.assertIn('longer than 1s', tail)
+        self.assertTrue(tail.startswith('check timed out after 2s'), tail)   # wait in the hub queue + run
 
 
 class SessionTest(RunnerCase):
@@ -315,7 +349,177 @@ class CleanupAndStopTest(RunnerCase):
         t.join(10)
         self.assertLess(time.monotonic() - started, 10)
         self.assertEqual(result[0][0], -15)   # SIGTERM
-        self.assertEqual(runner.LIVE, set())
+        self.assertEqual(runner.LIVE, {})
+
+    def test_stop_task_ends_only_that_task(self):
+        results = {}
+        threads = [threading.Thread(target=lambda t=t: results.__setitem__(
+            t, runner.run_bounded(['sleep', '30'], self.tmp, 60, tid=t))) for t in (1, 2)]
+        for t in threads:
+            t.start()
+        for _ in range(200):
+            if sorted(runner.LIVE.values()) == [1, 2]:
+                break
+            time.sleep(0.02)
+        self.assertEqual(runner.stop_task(1), 1)
+        threads[0].join(10)
+        self.assertEqual(results[1][0], -15)
+        self.assertEqual(list(runner.LIVE.values()), [2])
+        self.assertEqual(runner.stop_task(3), 0)
+        self.assertEqual(runner.stop_all(), 1)
+        threads[1].join(10)
+        self.assertEqual(results[2][0], -15)
+
+    def test_keep_branch_removes_only_the_worktree(self):
+        out = self.run_task(self.task(brief='STUB:done a.txt hello'))
+        task = self.task(worktree=out.worktree, branch=out.branch)
+        self.assertTrue(runner.remove_worktree(task, self.project, keep_branch=True))
+        self.assertFalse(os.path.exists(out.worktree))
+        self.assertEqual(sh(self.repo, 'branch', '--list', '--format=%(refname:short)', out.branch), out.branch)
+
+    def test_stop_hub_runs_of_the_task_session(self):
+        status = os.path.join(self.tmp, 'status.json')
+        with open(status, 'w') as f:
+            json.dump({'ok': True, 'runs': [{'id': 4, 'session': 'task-3'}, {'id': 5, 'session': 'task-30'},
+                                            {'id': 6, 'session': 'live'}],
+                       'queue': [{'id': 7, 'session': 'task-3', 'position': 1}]}, f)
+        with mock.patch.dict(os.environ, {'STUB_AGENTHUB_STATUS': status}):
+            self.assertEqual(runner.stop_hub_runs(self.task(tid=3), self.settings), 2)
+        self.assertEqual(self.hub_calls(), [['status', '--json'],
+                                            ['stop', '4', '--reason', 'task queue restarted'],
+                                            ['stop', '7', '--reason', 'task queue restarted']])
+
+    def test_stop_hub_runs_is_best_effort(self):
+        self.assertEqual(runner.stop_hub_runs(self.task(), self.settings), 0)   # an empty status
+        self.settings.agenthub = os.path.join(self.tmp, 'missing')
+        self.assertEqual(runner.stop_hub_runs(self.task(), self.settings), 0)
+        broken = os.path.join(self.tmp, 'broken.json')
+        with open(broken, 'w') as f:
+            f.write('not json')
+        self.settings.agenthub = AGENTHUB
+        with mock.patch.dict(os.environ, {'STUB_AGENTHUB_STATUS': broken}):
+            self.assertEqual(runner.stop_hub_runs(self.task(), self.settings), 0)
+
+
+class MergerTest(RunnerCase):
+    """A merge task: the queue rebases; the stub merger only rewrites the conflicted files it is given."""
+
+    def commit_on_main(self, name, text):
+        with open(os.path.join(self.repo, name), 'w') as f:
+            f.write(text)
+        sh(self.repo, 'add', name)
+        sh(self.repo, 'commit', '-q', '-m', f'main: {name}')
+
+    def parent(self, *briefs):
+        out = None
+        for i, brief in enumerate(briefs):
+            out = self.run_task(self.task(brief=brief, worktree=out and out.worktree, attempts=i))
+        return out
+
+    def merge(self, parent, brief='Keep both.', tid=2):
+        return self.run_task(self.task(tid=tid, title='merge T1', kind='merge', brief=brief,
+                                       worktree=parent.worktree, branch=parent.branch))
+
+    def assert_clean(self, wt):
+        self.assertEqual(sh(wt, 'status', '--porcelain'), '')
+        self.assertFalse(runner.rebase_in_progress(wt))
+
+    def claude_calls(self):
+        return [c for c in self.hub_calls() if c[:1] == ['run'] and CLAUDE in c]
+
+    def test_clean_rebase_does_not_ask_claude(self):
+        parent = self.parent('STUB:done a.txt mine')
+        self.commit_on_main('b.txt', 'base\n')
+        before = len(self.claude_calls())
+        out = self.merge(parent)
+        self.assertEqual(out.status, 'done', out.summary)
+        self.assertEqual(len(self.claude_calls()), before)
+        self.assertEqual(out.files, ['a.txt'])
+        self.assertEqual(sh(out.worktree, 'merge-base', 'HEAD', 'main'), sh(self.repo, 'rev-parse', 'main'))
+        self.assert_clean(out.worktree)
+
+    def test_conflict_resolved_by_the_merger_then_rebase_continues(self):
+        parent = self.parent('STUB:conflict README mine')
+        self.commit_on_main('README', 'theirs\nsecond\n')
+        out = self.merge(parent)
+        self.assertEqual(out.status, 'done', out.summary)
+        self.assertEqual(out.files, ['README'])
+        with open(os.path.join(out.worktree, 'README')) as f:
+            self.assertEqual(sorted(f.read().splitlines()), ['mine', 'second', 'theirs'])
+        self.assertEqual(sh(out.worktree, 'merge-base', 'HEAD', 'main'), sh(self.repo, 'rev-parse', 'main'))
+        self.assertEqual(sh(out.worktree, 'rev-parse', '--abbrev-ref', 'HEAD'), parent.branch)
+        self.assert_clean(out.worktree)
+        log = self.log_text(out)
+        self.assertIn('Conflicted files:\n  - README', log)
+        self.assertIn('no commit, add, rebase', log)
+        self.assertIn('T2 merger round 1', log)
+
+    def test_new_conflicts_go_to_the_next_round(self):
+        parent = self.parent('STUB:conflict README one', 'STUB:conflict README two')
+        self.commit_on_main('README', 'theirs\nsecond\n')
+        out = self.merge(parent)
+        self.assertEqual(out.status, 'done', out.summary)
+        self.assertIn('merger round 2', self.log_text(out))
+        self.assert_clean(out.worktree)
+
+    def test_rounds_are_capped(self):
+        parent = self.parent('STUB:conflict README one', 'STUB:conflict README two')
+        self.commit_on_main('README', 'theirs\nsecond\n')
+        head = sh(parent.worktree, 'rev-parse', 'HEAD')
+        with mock.patch.object(runner, 'MERGE_ROUNDS', 1):
+            out = self.merge(parent)
+        self.assertEqual(out.status, 'failed')
+        self.assertIn('conflicts remain after 1 rounds: README', out.summary)
+        self.assert_clean(out.worktree)
+        self.assertEqual(sh(out.worktree, 'rev-parse', 'HEAD'), head)
+
+    def test_any_answer_but_done_aborts_the_rebase(self):
+        cases = (('MERGER:question Which side?', 'question', None), ('MERGER:fail too hard', 'failed', None),
+                 ('MERGER:limit 1900000000', 'limit', None), ('MERGER:leave', 'failed', 'markers left in: README'),
+                 ('Keep both.', 'shed', '75'))
+        for i, (brief, status, words) in enumerate(cases):
+            with self.subTest(brief=brief):
+                self.setUp()
+                parent = self.parent('STUB:conflict README mine')
+                self.commit_on_main('README', 'theirs\nsecond\n')
+                head = sh(parent.worktree, 'rev-parse', 'HEAD')
+                env = {'STUB_AGENTHUB_EXIT': '75'} if status == 'shed' else {}
+                with mock.patch.dict(os.environ, env):
+                    out = self.merge(parent, brief=brief)
+                self.assertEqual(out.status, status, out.summary)
+                if words:
+                    self.assertIn(words, out.summary)
+                self.assert_clean(out.worktree)
+                self.assertEqual(sh(out.worktree, 'rev-parse', 'HEAD'), head)
+
+    def test_leftover_rebase_is_aborted_first(self):
+        parent = self.parent('STUB:conflict README mine')
+        self.commit_on_main('README', 'theirs\nsecond\n')
+        crashed = subprocess.run(['git', '-C', parent.worktree, 'rebase', 'main'], capture_output=True)
+        self.assertNotEqual(crashed.returncode, 0)
+        self.assertTrue(runner.rebase_in_progress(parent.worktree))
+        out = self.merge(parent)
+        self.assertEqual(out.status, 'done', out.summary)
+        self.assert_clean(out.worktree)
+
+    def test_push_mode_rebases_onto_the_fetched_remote_base(self):
+        remote = os.path.join(self.tmp, 'remote.git')
+        sh(self.tmp, 'init', '-q', '--bare', '-b', 'main', remote)
+        sh(self.repo, 'remote', 'add', 'origin', remote)
+        sh(self.repo, 'push', '-q', 'origin', 'main')
+        self.project.mode = 'push'
+        parent = self.parent('STUB:conflict README mine')
+        other = os.path.join(self.tmp, 'other')
+        sh(self.tmp, 'clone', '-q', remote, other)
+        with open(os.path.join(other, 'README'), 'w') as f:
+            f.write('remote\nsecond\n')
+        sh(other, '-c', 'user.name=o', '-c', 'user.email=o@example.invalid', 'commit', '-qam', 'remote work')
+        sh(other, 'push', '-q', 'origin', 'main')
+        out = self.merge(parent)
+        self.assertEqual(out.status, 'done', out.summary)
+        with open(os.path.join(out.worktree, 'README')) as f:
+            self.assertEqual(sorted(f.read().splitlines()), ['mine', 'remote', 'second'])
+        self.assertEqual(sh(out.worktree, 'merge-base', 'HEAD', 'origin/main'), sh(other, 'rev-parse', 'HEAD'))
 
 
 class CommitTest(RunnerCase):

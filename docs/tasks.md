@@ -34,8 +34,12 @@ Every 5 seconds the dispatcher looks at the queue. Unless it is paused, it start
 `max_running` executors run: the task moves `queued > running` in one compare-and-set, and a worker thread runs:
 
 1. **Executor.** A worktree `<repo>/.agenthub/worktrees/T<id>` on branch `agenthub/T<id>-<slug>` from the project
-   base, and `claude -p` with the brief, through `agenthub run --session task-<id> --kind agent`. It waits in the
-   hub's queue like any heavy command. The executor does not commit: when it answers `done`, the queue commits
+   base, and `claude -p` with the brief, through `agenthub run --session task-<id> --kind agent --wait <task_timeout>`.
+   It waits in the hub's queue like any heavy command, at most `task_timeout`: when the wait expires the hub sheds
+   it (exit 75) and the task goes back to the queue without spending an attempt; the whole step (wait and run) is
+   stopped after twice `task_timeout`. A task's worktree must be the top of a git worktree: a folder inside the
+   owner's checkout never counts, so the queue never commits or lands the owner's own work. The executor changes
+   no git history (it does not commit, rebase or push): when it answers `done`, the queue commits
    every tracked file it changed and the new files it lists in `files`; other untracked files (caches, build
    output) stay out and are named in the summary. The executor and its checks run with `AGENTHUB_TASK=<id>` in
    their environment: no one sits at a terminal for them, so a hook that waits for the user (a Stop hook that
@@ -69,12 +73,26 @@ What each outcome does:
 ### Conflicts: the merge task
 
 When the rebase conflicts, the dispatcher adds a task of kind `merge` (`parent` = the task, same project, same
-worktree and branch, title `merge T<id>`). Its brief holds the task's brief and summary and, for every task of
-the same project that already landed and touched the conflicting files, that task's title, brief, summary and
-the commits it added (`git log --stat` of its landed range) plus their diff of those files (at most 400 lines), with the instruction: rebase onto the base,
-resolve every conflict so the specs of both tasks hold, run the checks, commit. It goes through the queue like
-any task. When it is done the original task is landed again; when it fails, the original fails too. A conflict
-that comes back after `max_attempts` merge tasks fails the original.
+worktree and branch, title `merge T<id>`). Its brief is a spec for a human reader: the task's brief and summary and,
+for every task of the same project that already landed and touched the conflicting files, that task's title,
+brief, summary and the commits it added (`git log --stat` of its landed range) plus their diff of those files (at
+most 400 lines): what both tasks must keep. It goes through the queue like any task, but the queue does the git
+work itself:
+
+1. A rebase left over from an earlier attempt is aborted; in `push` mode the base is fetched first; then the queue
+   runs `git rebase <base>` in the worktree. A clean rebase finishes the merge task without calling `claude`.
+2. On conflicts, up to 5 rounds: `claude -p` gets the brief plus the merger rules: the conflicted files of this
+   round by name; edit them so the specs of both sides hold and no conflict marker lines (`<<<<<<< `, `=======`,
+   `>>>>>>> `, `||||||| `) remain; run no git command that changes history or the index state of the rebase (no
+   commit, add, rebase, merge, reset, checkout, push). The queue then checks the files for marker lines (any left:
+   the merge task fails with their names), stages them and runs `git rebase --continue`; new conflicts start the
+   next round. Still conflicting after 5 rounds: failed.
+3. A question, failure, usage limit, shed, refusal or timeout from `claude` aborts the rebase (the worktree is
+   clean again, so the next attempt starts from scratch) and is handled like the same outcome of any task.
+
+When the merge task is done (its files are the diff of the branch against the base), the original task is landed
+again; when it fails, the original fails too. A conflict that comes back after `max_attempts` merge tasks fails the
+original.
 
 ## Pauses and the inbox
 
