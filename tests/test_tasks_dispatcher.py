@@ -486,6 +486,19 @@ class WorkerDeathTest(Base):
         self.assertIn('error', whats)
         self.assertIn('requeued', whats)
 
+    def test_a_task_that_keeps_killing_its_worker_fails(self):
+        a = self.add('a')
+
+        def broken(*args):
+            raise KeyError('bug')
+        self.d.checked = broken
+        for _ in range(3):
+            self.step()
+        t = self.store.get(a)
+        self.assertEqual(t['state'], 'failed')
+        self.assertIn('died 3 times', t['result']['reason'])
+        self.assertEqual(self.step(), [])   # no fourth start
+
 
 class QualityTest(Base):
     def test_too_many_failures_pause(self):

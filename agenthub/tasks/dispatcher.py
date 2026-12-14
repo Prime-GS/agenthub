@@ -24,6 +24,7 @@ KILL_WAIT = 20               # then: how long the stopped executors get to exit
 LOG_TAIL = 60                # lines of a failed attempt's log carried into the next attempt's brief
 DIFF_LINES = 400             # lines of another task's diff in a merge brief
 GIT_TIMEOUT = 30
+CRASH_LIMIT = 3              # worker threads dying on one task before it fails
 RACE_RETRIES = 3             # landings lost to a moving base before the owner is asked
 LAND_BACKOFF = 60            # seconds before a landing shed by the hub or lost to a push race is tried again
 INBOX_TEXT = 500             # characters of one inbox line's text
@@ -53,6 +54,7 @@ class Dispatcher:
         self.lock = threading.Lock()
         self.busy = {}             # task id -> (step, thread); step 'run' counts against max_running
         self.races = {}            # task id -> landings lost to a moving base
+        self.crashes = {}          # task id -> worker threads that died on it
         self.land_after = {}       # task id -> clock time before which its landing is not tried again
         self.killed = set()        # cancelled tasks whose executor was told to stop
         self.stopping = threading.Event()
@@ -145,9 +147,16 @@ class Dispatcher:
             try:
                 fn(*args)
             except Exception:   # a bug or a locked store must not leave the task held by a dead thread
-                self.note(tid, 'error', traceback.format_exc(limit=5))
+                trace = traceback.format_exc(limit=5)
+                self.note(tid, 'error', trace)
+                self.crashes[tid] = self.crashes.get(tid, 0) + 1
                 try:
-                    if self.store.transition(tid, 'running', 'queued'):
+                    if self.crashes[tid] >= CRASH_LIMIT:   # the same bug again: stop looping on this task
+                        task = self.store.get(tid)
+                        if task and task['state'] == 'running':
+                            self.fail(task, 'running', f'its worker thread died {CRASH_LIMIT} times: '
+                                                       f'{first_line(trace.strip().splitlines()[-1])}')
+                    elif self.store.transition(tid, 'running', 'queued'):
                         self.note(tid, 'requeued', 'its worker thread died; queued again, no attempt spent')
                 except Exception:
                     pass   # still 'running': the next start of the dispatcher queues it again

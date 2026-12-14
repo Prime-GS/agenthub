@@ -77,6 +77,11 @@ What each outcome does:
 | push rejected twice because the base moved | stays `merging`, landed again no sooner than 60 seconds later; after 3 such races `needs_owner` |
 | rebase conflict | a merge task (below); the task waits in `merging` |
 
+Only a worktree the queue made counts as a task's worktree: the top of a git worktree under
+`<repo>/.agenthub/worktrees/`. A task whose recorded worktree is anything else (the owner's checkout, another
+worktree, a plain folder) gets a fresh one, and landing refuses it, so the queue never commits or pushes the
+owner's own work. A worker thread that dies on a task puts it back in the queue; the third death fails it.
+
 ### Conflicts: the merge task
 
 When the rebase conflicts, the dispatcher adds a task of kind `merge` (`parent` = the task, same project, same

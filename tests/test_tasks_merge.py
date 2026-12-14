@@ -152,6 +152,8 @@ class MergeTest(unittest.TestCase):
         os.makedirs(plain)
         self.write(plain, 'x.txt', 'owner work\n')
         t = {'id': 1, 'title': 'task 1', 'branch': 'main', 'worktree': plain, 'check_cmd': None}
+        root = dict(t, worktree=self.repo)   # the owner's checkout itself is a worktree top, still not the queue's
+        self.assertEqual(merge_task(root, self.project, self.settings).status, 'check_failed')
         for mode in ('push', 'branch'):
             with self.subTest(mode=mode):
                 self.project.mode = mode

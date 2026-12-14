@@ -149,14 +149,21 @@ def is_worktree(path):
     return os.path.realpath(top) == os.path.realpath(path)
 
 
+def queue_worktree(path, project):
+    """A worktree this queue made: the top of a git worktree under <repo>/.agenthub/worktrees/, never the owner's
+    checkout or a folder in it."""
+    root = os.path.join(os.path.realpath(project.path), '.agenthub', 'worktrees') + os.sep
+    return bool(path) and os.path.realpath(path).startswith(root) and is_worktree(path)
+
+
 def ensure_worktree(task, project):
     """(worktree, branch, base ref): the task's worktree when it is still there, else a new one."""
     repo = project.path
     exclude_worktrees(repo)
     wt = task.get('worktree')
-    if not is_worktree(wt):
+    if not queue_worktree(wt, project):
         wt = os.path.join(repo, '.agenthub', 'worktrees', f'T{task["id"]}')
-    if is_worktree(wt):
+    if queue_worktree(wt, project):
         branch = git(wt, 'rev-parse', '--abbrev-ref', 'HEAD')
         return wt, branch, base_ref(project, fetch=False)
     base = base_ref(project, fetch=True)
@@ -473,7 +480,7 @@ def ask_claude(task, project, settings, wt, text, out, label):
 
 def run_executor(task, project, settings):
     log = log_path(task, settings)
-    reused = is_worktree(task.get('worktree'))
+    reused = queue_worktree(task.get('worktree'), project)
     try:
         wt, branch, base = ensure_worktree(task, project)
     except (GitError, OSError) as e:

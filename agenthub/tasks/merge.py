@@ -30,7 +30,7 @@ class GitError(Exception):
 def merge_task(task, project, settings):
     with repo_lock(settings.state_dir, project.path):
         wt = task.get('worktree')
-        if not runner.is_worktree(wt):
+        if not runner.queue_worktree(wt, project):
             return MergeOutcome('check_failed', f'not a queue worktree: {wt}')
         try:
             runner.abort_leftover_rebase(wt)

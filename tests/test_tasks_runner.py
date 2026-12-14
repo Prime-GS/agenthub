@@ -134,6 +134,20 @@ class WorktreeTest(RunnerCase):
         self.assertFalse(os.path.exists(os.path.join(plain, 'a.txt')))
         self.assertEqual(sh(self.repo, 'rev-parse', '--abbrev-ref', 'HEAD'), 'main')
 
+    def test_the_owners_checkout_and_other_worktrees_are_not_the_queues(self):
+        other = os.path.join(self.tmp, 'mine')
+        sh(self.repo, 'worktree', 'add', '-q', '-b', 'mine', other)
+        for path in (self.repo, other):
+            with self.subTest(path=path):
+                self.assertTrue(runner.is_worktree(path))              # a worktree top, but not one the queue made
+                self.assertFalse(runner.queue_worktree(path, self.project))
+        with open(os.path.join(self.repo, 'README'), 'a') as f:
+            f.write('owner edit\n')
+        out = self.run_task(self.task(brief='STUB:done a.txt hello', worktree=self.repo))
+        self.assertEqual(out.worktree, os.path.join(self.repo, '.agenthub', 'worktrees', 'T1'))
+        self.assertEqual(sh(self.repo, 'status', '--porcelain'), 'M README')   # the owner's edit stays uncommitted
+        self.assertEqual(sh(self.repo, 'log', '--oneline', '-1', '--format=%s'), 'init')
+
     def test_not_a_repo_fails_without_running(self):
         self.project.path = os.path.join(self.tmp, 'nowhere')
         os.makedirs(self.project.path)
