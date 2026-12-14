@@ -122,6 +122,11 @@ class StoreTest(StoreCase):
         self.store.update(c, state='cancelled')
         self.assertEqual(self.store.recent_outcomes(10), ['failed', 'done'])
         self.assertEqual(self.store.recent_outcomes(1), ['failed'])
+        dep = self.add()
+        self.store.update(dep, state='failed', result={'reason': f'dependency T{b} failed', 'dependency': b})
+        bad = self.add()
+        self.store.update(bad, state='failed', result='not json')
+        self.assertEqual(self.store.recent_outcomes(10), ['failed', 'failed', 'done'])   # the dependent is left out
 
     def test_list_and_meta(self):
         a = self.add()

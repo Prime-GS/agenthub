@@ -17,16 +17,20 @@ result is checked, landed by the project's rule, and anything that needs the own
 
 ```
 queued ──> running ──> merging ──> done
-   ^          │           │
-   │          ├─> needs_owner (a question, or a branch waiting for the owner) ── task answer ──┐
-   │          └─> failed                                                                     │
-   └──────────────────────────────────────────────────────────────────────────────────────┘
+   ^  │       │           │
+   │  │       ├─> needs_owner (a question, or a landing lost to a moving base) ── task answer ──┐
+   │  │       └─> failed                                                                        │
+   │  └─> failed (a dependency failed or was cancelled)                                         │
+   └────────────────────────────────────────────────────────────────────────────────────────────┘
 any state that is not done or failed ──> cancelled (task cancel)
 ```
 
-A task is ready when it is `queued` and every task it depends on is `done`. Ready tasks start by priority, then
-by the time they were added; projects mix freely. Classes and aging between projects are the hub's job: the
-executor's session gets the class of the project's path from the hub config.
+A task is ready when it is `queued` and every task it depends on is `done`. A queued task whose dependency ended
+`failed` or `cancelled` can never start: on the next tick it fails with the reason `dependency T<n> failed` (or
+`cancelled`) and a line in the inbox, and so do the tasks that wait for it. Such a failure is not counted by the
+quality stop: the one real failure already is. Ready tasks start by priority, then by the time they were added;
+projects mix freely. Classes and aging between projects are the hub's job: the executor's session gets the class of
+the project's path from the hub config.
 
 ## How a task runs
 
@@ -43,8 +47,10 @@ Every 5 seconds the dispatcher looks at the queue. Unless it is paused, it start
    it exits.
 2. **Check.** The task's check (or the project's) runs in the worktree, also through the hub.
 3. **Landing** (`merging`), one at a time per repository: by the project's `mode`.
-   - `branch` (default): the branch stays; the task goes to `needs_owner` with the question
-     "branch `<branch>` is ready: …". Answering puts it back in the queue.
+   - `branch` (default): the task is `done` with `kept` in its result (`agenthub task show` prints it), the
+     inbox gets "T<id> branch ready: `<branch>` …", and the worktree is removed while the branch stays for the
+     owner to merge. A task that depends on it starts from the base branch and does not see the kept branch: for
+     a chain of tasks that build on each other use `push` mode.
    - `push`: rebase onto `<remote>/<base>`, run the project check, push `HEAD` to the base. A landed task keeps
      the range of commits it added (`<remote>/<base> <old>..<new>` in its result); its worktree and branch, and
      those of its merge tasks, are removed.
@@ -61,9 +67,10 @@ What each outcome does:
 | shed by the hub (exit 75) | back to `queued`, attempt not spent |
 | refused by the hub (exit 69, or 2 for an unknown kind) | `failed`, the dispatcher pauses: the hub config needs a fix |
 | landed | `done` |
+| branch kept (mode `branch`) | `done`, the branch waits for the owner |
 | landing check fails | like failed (the next attempt sees the check output) |
-| landing check shed by the hub | stays `merging`, landed again on a later tick |
-| push rejected twice because the base moved | stays `merging`, landed again; after 3 such races `needs_owner` |
+| landing check shed by the hub | stays `merging`, landed again no sooner than 60 seconds later |
+| push rejected twice because the base moved | stays `merging`, landed again no sooner than 60 seconds later; after 3 such races `needs_owner` |
 | rebase conflict | a merge task (below); the task waits in `merging` |
 
 ### Conflicts: the merge task
@@ -76,27 +83,38 @@ resolve every conflict so the specs of both tasks hold, run the checks, commit. 
 any task. When it is done the original task is landed again; when it fails, the original fails too. A conflict
 that comes back after `max_attempts` merge tasks fails the original.
 
+## Cancelling
+
+`agenthub task cancel ID` marks the task `cancelled` at once. On the next tick the dispatcher stops its executor
+or check if one still runs, and once nothing works on the task it removes the task's worktree and branch (once;
+the task's `worktree` field is cleared then). A cancelled merge task leaves the worktree alone: it is its
+parent's. A task cancelled while it lands is not stopped: a push already under way still goes through, and only
+the state change after it is dropped.
+
 ## Pauses and the inbox
 
 - **By hand:** `agenthub task pause` / `resume`. A pause stops only new tasks; running ones go on. It differs
   from `agenthub admissions pause`, which holds every heavy command on the machine, live sessions included.
 - **Usage limit:** a pause until the reset time; it lifts by itself (or `task resume`).
 - **Quality stop:** after a work task fails, if `fail_limit` (3) of the last `fail_window` (10) finished tasks
-  failed, the dispatcher pauses and says so. A pause by hand or by quality stays until `task resume`.
+  failed, the dispatcher pauses and says so. Tasks failed because a dependency failed do not count. A pause by
+  hand or by quality stays until `task resume`.
 - **Inbox:** everything that needs the owner (questions, branches ready, failures, pauses) is a dated line in
-  `<state_dir>/inbox.md` and a desktop notification when `notify-send` is installed. `agenthub task inbox` lists
-  the tasks waiting for the owner; `agenthub task answer ID "text"` appends the answer to the brief and queues the
-  task again.
+  `<state_dir>/inbox.md` and a desktop notification when `notify-send` is installed. `agenthub task inbox` lists the
+  tasks waiting for the owner (questions and failures; a kept branch is a `done` task, it shows in `inbox.md` and in
+  `agenthub task show`); `agenthub task answer ID "text"` appends the answer to the brief and queues the task again.
 
 ## Restarts
 
-On start the dispatcher puts tasks left in `running` back to `queued` without spending an attempt; the worktree
-is reused, and the executor is told an earlier attempt may have left work there. Tasks in `merging` stay there
-and are landed again (or keep waiting for their merge task). On `SIGTERM` running steps get 60 seconds to finish;
-then the dispatcher sends `SIGTERM` to the executors and checks still running and gives them 20 seconds. A task
-whose step ended because of the stop goes back to `queued` (a landing stays `merging`) without spending an
-attempt. The unit uses `KillMode=mixed` and `TimeoutStopSec=120`, so systemd signals only the dispatcher and
-leaves the stopping of the executors to it.
+On start the dispatcher puts tasks left in `running` back to `queued` without spending an attempt; the worktree is
+reused, and the executor is told an earlier attempt may have left work there. Before that it stops the task's hub
+runs that are still alive in their own scopes, so a new executor never shares the worktree with an old one. A worker
+thread that dies on an error (a locked database, a bug) puts its task back to `queued` the same way, with an event
+that says so. Tasks in `merging` stay there and are landed again (or keep waiting for their merge task). On
+`SIGTERM` running steps get 60 seconds to finish; then the dispatcher sends `SIGTERM` to the executors and checks
+still running and gives them 20 seconds. A task whose step ended because of the stop goes back to `queued` (a
+landing stays `merging`) without spending an attempt. The unit uses `KillMode=mixed` and `TimeoutStopSec=120`, so
+systemd signals only the dispatcher and leaves the stopping of the executors to it.
 
 ## Config: `~/.config/agenthub/tasks.toml`
 

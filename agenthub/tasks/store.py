@@ -232,9 +232,11 @@ class Store:
         return True
 
     def recent_outcomes(self, n):
-        """States of the last `n` finished work tasks, newest first: 'done' or 'failed'."""
+        """States of the last `n` finished work tasks, newest first: 'done' or 'failed'. A task failed only because
+        a dependency failed (result.dependency set) is left out: the quality stop counts each failure once."""
         with self._conn() as db:
             rows = db.execute("SELECT state FROM tasks WHERE kind = 'work' AND state IN ('done', 'failed')"
+                              " AND CASE WHEN json_valid(result) THEN json_extract(result, '$.dependency') END IS NULL"
                               ' ORDER BY updated DESC, id DESC LIMIT ?', (n,)).fetchall()
         return [r[0] for r in rows]
 

@@ -293,6 +293,8 @@ def task_show(store, settings, args):
         elif key in ('deps', 'result', 'files'):
             value = json.dumps(value, ensure_ascii=False)
         print(f'{key}: {value}')
+    if isinstance(task['result'], dict) and task['result'].get('kept'):   # mode 'branch': the owner merges it
+        print(f'kept: branch {task["branch"]} waits for the owner: {task["result"]["kept"]}')
     print('brief:')
     for line in task['brief'].splitlines():
         print(f'  {line}')
