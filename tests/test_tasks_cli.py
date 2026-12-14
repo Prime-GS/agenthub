@@ -68,6 +68,14 @@ class TaskCliTest(unittest.TestCase):
         self.assertIn('added', out.split('events:')[1])
         self.assertEqual(self.run_cli('task', 'show', '99')[0], 1)
 
+    def test_show_prints_a_kept_branch(self):
+        a = self.add()
+        self.store.update(a, state='done', branch='agenthub/T1-fix-it',
+                          result={'summary': 's', 'kept': '2 commit(s) ahead'})
+        code, out, _ = self.run_cli('task', 'show', str(a))
+        self.assertEqual(code, 0)
+        self.assertIn('kept: branch agenthub/T1-fix-it waits for the owner: 2 commit(s) ahead', out)
+
     def test_add_input_errors(self):
         brief = os.path.join(self.tmp.name, 'brief.md')
         with open(brief, 'w') as f:

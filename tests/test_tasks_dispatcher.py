@@ -1,6 +1,7 @@
 import fcntl
 import itertools
 import os
+import sqlite3
 import subprocess
 import tempfile
 import threading
@@ -81,8 +82,8 @@ class FakeStore:
 
     def recent_outcomes(self, n):
         with self.lock:
-            done = sorted((t for t in self.tasks.values() if t['kind'] == 'work' and t['state'] in ('done', 'failed')),
-                          key=lambda t: -t['updated'])
+            done = sorted((t for t in self.tasks.values() if t['kind'] == 'work' and t['state'] in ('done', 'failed')
+                           and 'dependency' not in (t['result'] or {})), key=lambda t: -t['updated'])
             return [t['state'] for t in done[:n]]
 
     def meta_get(self, key, default=None):
@@ -143,12 +144,16 @@ class Base(unittest.TestCase):
                                              worktree=f'/wt/T{t["id"]}', files=['a.py']))
         self.checks = Script((True, 'ok'))
         self.merges = Script(SimpleNamespace(status='merged', detail='origin/main abc', files=[]))
-        self.ended, self.cleaned = [], []
+        self.ended, self.cleaned, self.kept, self.killed, self.hub_stopped = [], [], [], [], []
         self.d = Dispatcher(self.store, self.settings, runner=lambda t, p, s: self.runs.pick(t),
                             checker=lambda t, p, s, wt: self.checks.pick(t),
                             merger=lambda t, p, s: self.merges.pick(t),
                             ender=lambda t, s: self.ended.append(t['id']), clock=lambda: self.now,
-                            stopper=lambda: 0, cleaner=lambda t, p: self.cleaned.append(t['id']))
+                            stopper=lambda: 0, cleaner=self.clean, killer=lambda tid: self.killed.append(tid) or 1,
+                            hub_stopper=lambda t, s: self.hub_stopped.append(t['id']) or 0)
+
+    def clean(self, task, project, keep_branch=False):
+        (self.kept if keep_branch else self.cleaned).append(task['id'])
 
     def add(self, title, **f):
         return self.store.add(project='/work/app', title=title, brief=f'do {title}', **f)
@@ -299,13 +304,19 @@ class OutcomeTest(Base):
         self.assertEqual(self.step(), [])
         self.assertEqual(self.state(b), 'queued')
 
-    def test_kept_branch_waits_for_owner(self):
+    def test_kept_branch_is_done_and_keeps_the_branch(self):
         a = self.add('a')
+        b = self.add('b', deps=[a])
+        self.settings.max_running = 1
         self.merges.by_title['a'] = [SimpleNamespace(status='kept', detail='2 commit(s) ahead', files=[])]
         self.step()
         t = self.store.get(a)
-        self.assertEqual((t['state'], t['question']), ('needs_owner', 'branch agenthub/T1 is ready: 2 commit(s) ahead'))
-        self.assertIn('T1 ready', self.inbox())
+        self.assertEqual((t['state'], t['question'], t['result']['kept']), ('done', None, '2 commit(s) ahead'))
+        self.assertIn('T1 branch ready: agenthub/T1 (a): 2 commit(s) ahead', self.inbox())
+        self.assertEqual((self.kept, self.cleaned), ([a], []))   # worktree goes, branch stays for the owner
+        self.assertEqual(self.ended, [a])
+        self.assertEqual(self.step(), [b])   # a dependent starts; no loop through the owner
+        self.assertEqual(len(self.merges.calls), 2)
 
     def test_landing_check_failed_takes_failed_path(self):
         a = self.add('a')
@@ -326,6 +337,10 @@ class OutcomeTest(Base):
                                      SimpleNamespace(status='merged', detail='origin/main def', files=[])]
         self.step()
         self.assertEqual((self.state(a), self.store.get(a)['attempts']), ('merging', 0))
+        self.now += 59
+        self.step()
+        self.assertEqual(len(self.merges.calls), 1)   # backs off: not landed again within a minute
+        self.now += 1
         self.step()
         self.assertEqual(self.state(a), 'done')
         self.assertEqual(len(self.runs.calls), 1)
@@ -337,7 +352,11 @@ class OutcomeTest(Base):
         self.step()
         self.assertEqual(self.state(a), 'merging')
         self.step()
+        self.assertEqual(len(self.merges.calls), 1)   # backs off after a race
+        self.now += 60
+        self.step()
         self.assertEqual(self.state(a), 'merging')
+        self.now += 60
         self.step()
         t = self.store.get(a)
         self.assertEqual(t['state'], 'needs_owner')
@@ -354,6 +373,118 @@ class OutcomeTest(Base):
         self.step()
         self.assertEqual(self.state(a), 'failed')
         self.assertIn('no project config', self.store.get(a)['result']['reason'])
+
+
+class DependencyTest(Base):
+    def test_failed_or_cancelled_dependency_fails_dependents_without_quality_stop(self):
+        self.settings.fail_limit = 2
+        a = self.add('a', max_attempts=1)
+        b = self.add('b', deps=[a])
+        c = self.add('c', deps=[b])
+        x = self.add('x')
+        y = self.add('y', deps=[x])
+        self.store.cancel(x)
+        self.runs.by_title['a'] = [outcome('failed', 'broke')]
+        self.settings.max_running = 1
+        self.step()
+        self.assertEqual(self.state(a), 'failed')
+        self.assertEqual(self.store.get(y)['result']['reason'], f'dependency T{x} cancelled')
+        self.step()
+        self.assertEqual([self.state(i) for i in (b, c)], ['failed', 'failed'])
+        self.assertEqual(self.store.get(b)['result']['reason'], f'dependency T{a} failed')
+        self.assertEqual(self.store.get(c)['result']['reason'], f'dependency T{b} failed')   # same tick, chained
+        self.assertIn(f'T{b} failed: b: dependency T{a} failed', self.inbox())
+        self.assertIsNone(self.store.meta_get('paused'))   # one real failure, not four
+        self.assertEqual(self.runs.calls, [a])
+        self.assertEqual(self.ended, [a])
+
+
+class CancelTest(Base):
+    def test_cancel_stops_the_executor_then_removes_the_worktree_once(self):
+        a = self.add('a')
+        self.runs.gate = threading.Event()
+        self.d.tick()
+        self.store.update(a, worktree='/wt/T1')
+        self.store.cancel(a)
+        self.d.tick()
+        self.d.tick()
+        self.assertEqual(self.killed, [a, a])   # every tick while the step holds it
+        self.assertEqual(self.cleaned, [])      # not while the executor may still write there
+        self.assertEqual([w for i, w, _ in self.store.log if i == a].count('cancel'), 1)
+        self.runs.gate.set()
+        self.assertTrue(self.d.wait(5))
+        self.step()
+        self.step()
+        self.assertEqual(self.cleaned, [a])
+        t = self.store.get(a)
+        self.assertEqual((t['state'], t['worktree']), ('cancelled', None))
+        self.assertEqual(self.merges.calls, [])
+        self.assertEqual(self.killed, [a, a])
+
+    def test_cancelled_parent_waits_for_its_merge_task_and_merge_task_keeps_the_worktree(self):
+        a = self.add('a')
+        self.merges.by_title['a'] = [SimpleNamespace(status='conflict', detail='c', files=['a.py'])]
+        self.step()
+        m = [t for t in self.store.list() if t['kind'] == 'merge'][0]
+        self.store.cancel(a)
+        self.runs.gate = threading.Event()
+        self.d.tick()   # the merge task runs in the parent's worktree
+        self.assertEqual(self.cleaned, [])
+        self.store.cancel(m['id'])
+        self.d.tick()
+        self.assertEqual(self.killed, [m['id']])
+        self.runs.gate.set()
+        self.assertTrue(self.d.wait(5))
+        self.step()
+        self.assertEqual(self.cleaned, [a])   # the parent's worktree, once; the merge task's is the same one
+        self.assertIsNone(self.store.get(a)['worktree'])
+        self.assertEqual(self.store.get(m['id'])['worktree'], '/wt/T1')
+
+
+class LandingRaceTest(Base):
+    def test_no_second_merge_task_while_one_is_open(self):
+        a = self.add('a')
+        self.merges.by_title['a'] = [SimpleNamespace(status='conflict', detail='c', files=['a.py'])]
+        self.step()
+        self.assertEqual(len([t for t in self.store.list() if t['kind'] == 'merge']), 1)
+        self.d.open_merge_task(self.store.get(a), self.project, 'c', ['a.py'])
+        self.assertEqual(len([t for t in self.store.list() if t['kind'] == 'merge']), 1)
+        self.assertIn('still open', [d for i, w, d in self.store.log if i == a and w == 'conflict'][-1])
+
+    def test_resume_rereads_merge_tasks_after_the_busy_check(self):
+        a = self.add('a')
+        self.store.transition(a, 'queued', 'merging', worktree='/wt/T1', branch='agenthub/T1')
+        plain = self.store.list
+
+        def stale(state=None, project=None):   # a worker opens a merge task right after the list was read
+            out = plain(state, project)
+            if state == 'merging' and not [t for t in plain() if t['kind'] == 'merge']:
+                self.store.add(project='/work/app', title=f'merge T{a}', brief='m', kind='merge', parent=a)
+            return out
+        self.store.list = stale
+        m = a + 1
+        self.assertEqual(self.d.tick(), [m])   # the merge task starts; the parent is not landed beside it
+        self.assertTrue(self.d.wait(5))
+        self.assertEqual(self.merges.calls, [])
+        self.assertEqual(self.state(a), 'merging')
+        self.store.list = plain
+        self.step()
+        self.assertEqual((self.merges.calls, self.state(a)), ([a], 'done'))
+
+
+class WorkerDeathTest(Base):
+    def test_a_dead_worker_puts_its_task_back(self):
+        a = self.add('a')
+
+        def locked(*args):
+            raise sqlite3.OperationalError('database is locked')
+        self.d.checked = locked
+        self.step()
+        t = self.store.get(a)
+        self.assertEqual((t['state'], t['attempts']), ('queued', 0))
+        whats = [w for i, w, _ in self.store.log if i == a]
+        self.assertIn('error', whats)
+        self.assertIn('requeued', whats)
 
 
 class QualityTest(Base):
@@ -409,7 +540,10 @@ class ConflictTest(Base):
         self.assertIn('did second', m['brief'])
         self.assertIn('Landed before: T1: first', m['brief'])
         self.assertIn('+x = 2', m['brief'])        # the earlier task's diff of the shared file
-        self.assertIn('rebase the branch onto origin/main', m['brief'])
+        self.assertIn('The queue rebases the branch onto origin/main', m['brief'])
+        self.assertIn('the files with conflicts: a.py', m['brief'])
+        self.assertIn('Do not run git commands', m['brief'])
+        self.assertIn('the queue finishes the rebase and lands the branch', m['brief'])
         self.assertIn('conflict', [w for i, w, _ in self.store.log if i == second])
 
         self.assertEqual(self.step(), [m['id']])   # the merge task runs; the original waits
@@ -437,7 +571,7 @@ class ConflictTest(Base):
         self.assertIn('commit 2', text)
         self.assertIn('+y = 2', text)
         self.assertIn('+z = 3', text)
-        self.assertNotIn('commit 0', text)
+        self.assertNotIn('commit 0', text.splitlines())   # the subject line; a hash may start with 0
 
     def test_failed_merge_task_fails_original(self):
         a = self.add('a')
@@ -459,6 +593,7 @@ class DaemonTest(Base):
         self.store.transition(a, 'queued', 'running')
         self.store.transition(b, 'queued', 'merging', worktree='/wt/T2', branch='agenthub/T2')
         self.assertEqual(self.d.recover(), [a])
+        self.assertEqual(self.hub_stopped, [a])   # its hub runs from before the restart are stopped first
         self.assertEqual((self.state(a), self.store.get(a)['attempts']), ('queued', 0))
         self.assertEqual(self.state(b), 'merging')
         self.step()

@@ -25,6 +25,7 @@ LOG_TAIL = 60                # lines of a failed attempt's log carried into the 
 DIFF_LINES = 400             # lines of another task's diff in a merge brief
 GIT_TIMEOUT = 30
 RACE_RETRIES = 3             # landings lost to a moving base before the owner is asked
+LAND_BACKOFF = 60            # seconds before a landing shed by the hub or lost to a push race is tried again
 INBOX_TEXT = 500             # characters of one inbox line's text
 TERMINAL = ('done', 'failed', 'cancelled')
 SHED = re.compile(r'\bexit(?:ed)?(?: code| status)?:? 75\b')
@@ -33,23 +34,27 @@ SPAN = re.compile(r'\b([0-9a-f]{7,40})\.\.([0-9a-f]{7,40})\b')   # the commits a
 
 class Dispatcher:
     def __init__(self, store, settings, runner=None, checker=None, merger=None, ender=None, clock=time.time,
-                 stopper=None, cleaner=None):
-        if None in (runner, checker, ender, stopper, cleaner):
+                 stopper=None, cleaner=None, killer=None, hub_stopper=None):
+        if None in (runner, checker, ender, stopper, cleaner, killer, hub_stopper):
             from . import runner as runmod   # imported on use: tests pass fakes and need no executor
             runner = runner or runmod.run_executor
             checker = checker or runmod.run_check
             ender = ender or runmod.end_session
             stopper = stopper or runmod.stop_all
             cleaner = cleaner or runmod.remove_worktree
+            killer = killer or runmod.stop_task
+            hub_stopper = hub_stopper or runmod.stop_hub_runs
         if merger is None:
             from .merge import merge_task
             merger = merge_task
         self.store, self.settings = store, settings
         self.runner, self.checker, self.merger, self.ender, self.clock = runner, checker, merger, ender, clock
-        self.stopper, self.cleaner = stopper, cleaner
+        self.stopper, self.cleaner, self.killer, self.hub_stopper = stopper, cleaner, killer, hub_stopper
         self.lock = threading.Lock()
         self.busy = {}             # task id -> (step, thread); step 'run' counts against max_running
         self.races = {}            # task id -> landings lost to a moving base
+        self.land_after = {}       # task id -> clock time before which its landing is not tried again
+        self.killed = set()        # cancelled tasks whose executor was told to stop
         self.stopping = threading.Event()
 
     # ---- one step of the loop
@@ -58,6 +63,9 @@ class Dispatcher:
         """Land what waits for landing, then start ready tasks up to max_running unless paused; ids started."""
         if self.stopping.is_set():
             return []
+        tasks = self.store.list()
+        self.fail_orphans(tasks)
+        self.reap_cancelled(tasks)
         self.resume_landings()
         if self.paused():
             return []
@@ -70,6 +78,49 @@ class Dispatcher:
             self.spawn(task['id'], 'run', self.work, task)
             started.append(task['id'])
         return started
+
+    def fail_orphans(self, tasks):
+        """Queued tasks whose dependency ended failed or cancelled can never start: they fail, without counting
+        toward the quality stop."""
+        state = {t['id']: t['state'] for t in tasks}
+        for t in sorted(tasks, key=lambda t: t['id']):
+            if t['state'] != 'queued':
+                continue
+            dead = next((d for d in t.get('deps') or [] if state.get(d) in ('failed', 'cancelled')), None)
+            if dead is None:
+                continue
+            if self.fail(t, 'queued', f'dependency T{dead} {state[dead]}', dependency=dead):
+                state[t['id']] = 'failed'   # its own dependents fail in the same tick
+
+    def reap_cancelled(self, tasks):
+        """Cancelled tasks: an executor still running for one is stopped; once nothing holds it, its worktree goes."""
+        for t in tasks:
+            if t['state'] != 'cancelled':
+                continue
+            tid = t['id']
+            with self.lock:
+                step = self.busy.get(tid, (None,))[0]
+            if step == 'run':
+                try:
+                    stopped = self.killer(tid)
+                except Exception as e:
+                    stopped = None
+                    self.note(tid, 'error', f'stopping the executor failed: {e!r}')
+                if tid not in self.killed:
+                    self.killed.add(tid)
+                    self.note(tid, 'cancel', f'executor told to stop ({stopped} process(es))')
+                continue
+            if step is not None or not t.get('worktree') or t.get('kind') == 'merge':
+                continue   # a merge task's worktree is its parent's
+            if any(o['id'] != tid and o.get('worktree') == t['worktree'] and o['state'] not in TERMINAL
+                   for o in tasks):
+                continue   # a merge task still works there
+            try:
+                self.cleaner(t, self.settings.project_for(t['project']))
+            except Exception as e:
+                self.note(tid, 'error', f'removing the worktree failed: {e!r}')
+            self.store.update(tid, worktree=None)
+            self.killed.discard(tid)
 
     def running(self):
         with self.lock:
@@ -93,8 +144,13 @@ class Dispatcher:
         def body():
             try:
                 fn(*args)
-            except Exception:   # a bug here must not leave the task held by a dead thread
+            except Exception:   # a bug or a locked store must not leave the task held by a dead thread
                 self.note(tid, 'error', traceback.format_exc(limit=5))
+                try:
+                    if self.store.transition(tid, 'running', 'queued'):
+                        self.note(tid, 'requeued', 'its worker thread died; queued again, no attempt spent')
+                except Exception:
+                    pass   # still 'running': the next start of the dispatcher queues it again
             finally:
                 with self.lock:
                     self.busy.pop(tid, None)
@@ -194,27 +250,29 @@ class Dispatcher:
 
     def resume_landings(self):
         """Tasks in 'merging' that nothing works on: land them again, or wait for their merge task."""
-        tasks = self.store.list()
-        children = {}
-        for t in tasks:
-            if t.get('kind') == 'merge' and t.get('parent') is not None:
-                children.setdefault(t['parent'], []).append(t)
-        for t in tasks:
-            if t['state'] != 'merging':
+        for t in self.store.list(state='merging'):
+            tid = t['id']
+            if self.clock() < self.land_after.get(tid, 0):
+                continue   # shed or lost a race a moment ago: give the hub and the base some time
+            with self.lock:
+                if tid in self.busy:
+                    continue
+            # read after the busy check: a worker changes state and opens merge tasks before it leaves
+            fresh = self.store.get(tid)
+            if not fresh or fresh['state'] != 'merging':
                 continue
-            mine = sorted(children.get(t['id'], []), key=lambda c: c['id'])
+            mine = self.merge_children(fresh)
             if any(c['state'] not in TERMINAL for c in mine):
                 continue
             if mine and mine[-1]['state'] != 'done':
                 last = mine[-1]
-                self.fail(t, 'merging', f'merge task T{last["id"]} ended {last["state"]}')
+                self.fail(fresh, 'merging', f'merge task T{last["id"]} ended {last["state"]}')
                 continue
-            with self.lock:
-                if t['id'] in self.busy:
-                    continue
-            fresh = self.store.get(t['id'])   # read after the busy check: a worker changes state before it leaves
-            if fresh and fresh['state'] == 'merging':
-                self.spawn(t['id'], 'merge', self.land, fresh)
+            self.spawn(tid, 'merge', self.land, fresh)
+
+    def merge_children(self, task):
+        return sorted((t for t in self.store.list(project=task['project'])
+                       if t.get('kind') == 'merge' and t.get('parent') == task['id']), key=lambda t: t['id'])
 
     def land(self, task):
         tid = task['id']
@@ -230,20 +288,24 @@ class Dispatcher:
         self.note(tid, 'merge', f'{status}: {detail}')
         if self.stopping.is_set() and status not in ('merged', 'kept'):
             return   # stays 'merging': the next start lands it again
-        if status == 'merged':
+        self.land_after.pop(tid, None)   # set again below when this landing is to wait
+        if status in ('merged', 'kept'):
             self.races.pop(tid, None)
+        if status == 'merged':
             result = dict(task.get('result') or {}, merge=detail)
             if self.store.transition(tid, 'merging', 'done', result=result):
                 self.clean(task, project)
             self.end(task)
-        elif status == 'kept':
-            question = f'branch {task.get("branch")} is ready: {detail}'
-            if self.store.transition(tid, 'merging', 'needs_owner', question=question):
-                self.notify(f'T{tid} ready', f'{task["title"]}: {question}')
+        elif status == 'kept':   # mode 'branch': the branch is the result, the owner merges it
+            result = dict(task.get('result') or {}, kept=detail)
+            if self.store.transition(tid, 'merging', 'done', result=result):
+                self.notify(f'T{tid} branch ready', f'{task.get("branch")} ({task["title"]}): {detail}')
+                self.clean(task, project, keep_branch=True)
             self.end(task)
         elif status == 'conflict' and not files:
             # the base moved under two pushes in a row: no conflict to resolve, land again on a later tick
             self.races[tid] = self.races.get(tid, 0) + 1
+            self.land_after[tid] = self.clock() + LAND_BACKOFF
             if self.races[tid] >= RACE_RETRIES:
                 self.races.pop(tid, None)
                 question = f'landing lost to a moving base {RACE_RETRIES} times: {detail}'
@@ -253,14 +315,18 @@ class Dispatcher:
         elif status == 'conflict':
             self.open_merge_task(task, project, detail, files)
         elif SHED.search(detail):
-            pass   # the hub shed the check: stays 'merging', lands again on a later tick, no attempt spent
+            # the hub shed the check: stays 'merging', lands again after LAND_BACKOFF, no attempt spent
+            self.land_after[tid] = self.clock() + LAND_BACKOFF
         else:
             self.retry(task, 'merging', f'landing check failed: {first_line(detail)}', detail)
 
     def open_merge_task(self, task, project, detail, files):
         tid = task['id']
-        earlier = [t for t in self.store.list(project=task['project'])
-                   if t.get('kind') == 'merge' and t.get('parent') == tid]
+        earlier = self.merge_children(task)
+        live = [t['id'] for t in earlier if t['state'] not in TERMINAL]
+        if live:
+            self.note(tid, 'conflict', f'merge task T{live[0]} still open; no second one')
+            return
         if len(earlier) >= (task.get('max_attempts') or 2):
             self.fail(task, 'merging', f'conflict persists after {len(earlier)} merge task(s): {detail}')
             return
@@ -275,10 +341,11 @@ class Dispatcher:
         base = f'{project.remote}/{project.base}'
         parts = [
             f'Task T{task["id"]} ("{task["title"]}") is done on branch {task.get("branch")}, but it does not rebase '
-            f'cleanly onto {base}. Conflicting files: {", ".join(files)}.',
-            f'In this worktree: fetch {project.remote} {project.base}, rebase the branch onto {base}, resolve every '
-            'conflict so the specs of this task and of every task below still hold, run the checks, and commit. '
-            'Do not push: the queue lands the branch after you.',
+            f'cleanly onto {base}. The queue rebases the branch onto {base} in this worktree and stops at the '
+            f'conflicts; the files with conflicts: {", ".join(files)}.',
+            'Resolve the conflicts in these files so the specs of this task and of every task below both hold: '
+            'keep what each of them needs, drop nothing either one relies on. Do not run git commands (no add, '
+            'commit, rebase or push): the queue finishes the rebase and lands the branch after you.',
             f'## T{task["id"]}: {task["title"]}\n\nBrief:\n{task["brief"]}\n\n'
             f'Summary: {(task.get("result") or {}).get("summary") or "(none)"}',
         ]
@@ -311,24 +378,31 @@ class Dispatcher:
             self.note(task['id'], 'interrupted', 'the dispatcher stopped while it ran; queued again, no attempt spent')
         self.end(task)
 
-    def clean(self, task, project):
-        children = [t for t in self.store.list(project=task['project'])
-                    if t.get('kind') == 'merge' and t.get('parent') == task['id']]
-        for t in [task] + children:   # a merge task works in its parent's worktree; once landed nothing needs it
+    def clean(self, task, project, keep_branch=False):
+        extra = {'keep_branch': True} if keep_branch else {}
+        for t in [task] + self.merge_children(task):   # a merge task works in its parent's worktree
             try:
-                self.cleaner(t, project)
+                self.cleaner(t, project, **extra)
             except Exception as e:
                 self.note(task['id'], 'error', f'removing the worktree failed: {e!r}')
 
-    def fail(self, task, frm, reason, **fields):
+    def fail(self, task, frm, reason, dependency=None, **fields):
+        """The task fails; True when this call moved it. A failure for a dependency (its id in result) is not the
+        task's own: it ends no hub session and does not count toward the quality stop."""
         tid = task['id']
         result = dict(task.get('result') or {}, reason=reason)
-        if self.store.transition(tid, frm, 'failed', result=result, **fields):
+        if dependency is not None:
+            result['dependency'] = dependency
+        moved = self.store.transition(tid, frm, 'failed', result=result, **fields)
+        if moved:
             self.note(tid, 'reason', reason)
             self.notify(f'T{tid} failed', f'{task["title"]}: {first_line(reason)}')
+        if dependency is not None:
+            return moved
         self.end(task)
         if task.get('kind', 'work') == 'work':
             self.quality()
+        return moved
 
     def quality(self):
         """After a work task failed: too many failures among the latest outcomes stop new tasks until the owner
@@ -366,9 +440,17 @@ class Dispatcher:
 
     def recover(self):
         """After a crash or a stop: executors died with the old process, so their tasks queue again (attempt not
-        spent; the worktree is reused). 'merging' stays: the next tick lands it again or waits for its merge task."""
+        spent; the worktree is reused). A hub run of such a task may outlive the old process in its own scope: it is
+        stopped first, so two executors never share the worktree. 'merging' stays: the next tick lands it again or
+        waits for its merge task."""
         back = []
         for t in self.store.list(state='running'):
+            try:
+                stopped = self.hub_stopper(t, self.settings)
+                if stopped:
+                    self.note(t['id'], 'recovered', f'stopped {stopped} hub run(s) left from before the restart')
+            except Exception as e:
+                self.note(t['id'], 'error', f'stopping its old hub runs failed: {e!r}')
             if self.store.transition(t['id'], 'running', 'queued'):
                 self.note(t['id'], 'recovered', 'the dispatcher restarted while it ran')
                 back.append(t['id'])
