@@ -255,6 +255,7 @@ class OutcomeTest(Base):
         self.assertEqual((t['state'], t['question'], t['attempts']), ('needs_owner', 'which port?', 0))
         self.assertIn('T1 asks', self.inbox())
         self.assertIn('which port?', self.inbox())
+        self.assertEqual(os.stat(os.path.join(self.settings.state_dir, 'inbox.md')).st_mode & 0o777, 0o600)
         self.assertEqual(self.ended, [a])
 
     def test_limit_pauses_until_reset_then_resumes(self):

@@ -92,14 +92,14 @@ def slug(title):
 
 def log_path(task, settings):
     d = os.path.join(settings.state_dir, 'logs')
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(d, mode=0o700, exist_ok=True)   # executor output may quote anything the repo holds
     return os.path.join(d, f'T{task["id"]}.log')
 
 
 def write_log(path, title, argv, code, out, err):
     stamp = datetime.datetime.now().astimezone().isoformat(timespec='seconds')
     shown = ' '.join(a if len(a) < 200 else a[:200] + '…' for a in argv)
-    with open(path, 'a', encoding='utf-8') as f:
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600), 'a', encoding='utf-8') as f:
         f.write(f'== {stamp} {title}\n$ {shown}\nexit: {code}\n-- stdout\n{out or ""}\n-- stderr\n{err or ""}\n')
 
 

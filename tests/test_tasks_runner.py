@@ -78,6 +78,8 @@ class WorktreeTest(RunnerCase):
             self.assertEqual(f.read().splitlines().count('.agenthub/'), 1)
         self.assertEqual(out.files, ['a.txt'])
         self.assertEqual(out.log, os.path.join(self.settings.state_dir, 'logs', 'T1.log'))
+        self.assertEqual(os.stat(out.log).st_mode & 0o777, 0o600)   # executor output stays the owner's
+        self.assertEqual(os.stat(os.path.dirname(out.log)).st_mode & 0o777, 0o700)
         self.assertEqual(out.usage['total_cost_usd'], 0.01)
 
     def test_reuses_the_task_worktree(self):

@@ -89,7 +89,8 @@ def _decode(row):
 class Store:
     def __init__(self, path):
         self.path = path
-        os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        os.makedirs(os.path.dirname(os.path.abspath(path)), mode=0o700, exist_ok=True)
+        os.close(os.open(path, os.O_CREAT | os.O_RDWR, 0o600))   # briefs and results stay the owner's, like history.py
         with self._conn() as db:
             db.execute('PRAGMA journal_mode=WAL')
             db.executescript(SCHEMA)

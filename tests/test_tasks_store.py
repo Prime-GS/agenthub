@@ -21,6 +21,10 @@ class StoreCase(unittest.TestCase):
     def add(self, title='t', **f):
         return self.store.add(project='/repo', title=title, brief='do it', **f)
 
+    def test_the_database_is_the_owners_only(self):
+        self.assertEqual(os.stat(self.store.path).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(os.path.dirname(self.store.path)).st_mode & 0o777, 0o700)
+
 
 class StoreTest(StoreCase):
     def test_add_defaults_and_json_fields(self):

@@ -466,7 +466,7 @@ class Dispatcher:
         return back
 
     def serve(self, interval=TICK, grace=STOP_GRACE):
-        os.makedirs(self.settings.state_dir, exist_ok=True)
+        os.makedirs(self.settings.state_dir, mode=0o700, exist_ok=True)
         path = os.path.join(self.settings.state_dir, 'dispatcher.lock')
         fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
         try:
@@ -516,9 +516,10 @@ def notify(state_dir, title, text, clock=time.time):
     if len(flat) > INBOX_TEXT:
         flat = flat[:INBOX_TEXT - 1] + '…'
     try:
-        os.makedirs(state_dir, exist_ok=True)
+        os.makedirs(state_dir, mode=0o700, exist_ok=True)
         stamp = time.strftime('%Y-%m-%d %H:%M', time.localtime(clock()))
-        with open(os.path.join(state_dir, 'inbox.md'), 'a') as f:
+        inbox = os.open(os.path.join(state_dir, 'inbox.md'), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(inbox, 'a') as f:
             f.write(f'- {stamp} {title}: {flat}\n')
     except Exception:
         pass

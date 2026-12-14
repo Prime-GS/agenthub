@@ -192,3 +192,6 @@ A task's own `check`, `agent`, `model`, `effort` and `priority` win over the pro
   live sessions keep running and their waiting commands go on without the hub, so restart at a quiet moment.
 - Landing in `push` mode never forces: a rejected push is retried after a fresh rebase, a conflict goes to a
   merge task, and nothing is pushed without the project check passing.
+- The state folder (`~/.local/state/agenthub/tasks` by default) holds briefs, results and the executors' full
+  output, so the queue creates it and its `logs/` folder with mode 0700, and `tasks.db`, the logs and `inbox.md`
+  with mode 0600.
