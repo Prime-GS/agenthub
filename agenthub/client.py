@@ -374,7 +374,7 @@ def print_status(st):
         print('pools    ' + '  '.join(f'{name} {len(p["held_by"])}/{p["size"]}' for name, p in m['pools'].items()))
     now = time.time()
     print(f'{"SESSION":<16} {"AGENT":<12} {"CLASS":<5} {"WHY":<26} CWD')
-    for s in st['sessions']:
+    for s in st['sessions'] + st.get('unregistered', []):
         print(f'{short(s["id"], 16):<16} {short(s["agent"], 12):<12} {s["class"]:<5} {short(s["source"], 26):<26} {s["cwd"]}')
     print(f'{"RUN":<5} {"SESSION":<16} {"CLASS":<5} {"KIND":<8} {"MEM now/est":<20} {"CPU":>6} {"AGE":>7}  COMMAND')
     for r in st['runs']:
@@ -384,6 +384,11 @@ def print_status(st):
         flag = f'  [stopping: {r["stopping"]}]' if r.get('stopping') else ''
         print(f'{r["id"]:<5} {short(r["session"], 16):<16} {r["class"]:<5} {r["kind"]:<8} {mem:<20} {cpu:>6} '
               f'{age(elapsed):>7}  {short(r["cmd"], 60)}{flag}')
+    if st.get('processes'):
+        print(f'{"PID":<8} {"CLASS":<5} {"STATE":<8} {"CORES":>5} {"NEED":>5} {"MEM":>9} {"FROZEN":>7}  COMMAND')
+    for p in st.get('processes', []):
+        print(f'{p["pid"]:<8} {p["class"]:<5} {p["state"]:<8} {p["cores"]:>5} {p["need"]:>5} '
+              f'{format_size(p["rss"]):>9} {age(p["frozen_for"]):>7}  {short(p["cmd"], 70)}')
     for q in st['queue']:
         cls = q['class'] if q.get('effective_class', q['class']) == q['class'] else f'{q["class"]}→{q["effective_class"]}'
         print(f'QUEUE #{q["position"]} run {q["id"]}  {cls}  {q["kind"]}  '

@@ -117,6 +117,9 @@ class Config:
     pools: dict = field(default_factory=dict)
     projects: list = field(default_factory=list)
     kinds: list = field(default_factory=list)
+    default_class: str = DEFAULT_CLASS
+    freeze: bool = True
+    never_freeze: list = field(default_factory=list)
     source: str = '(defaults)'
 
     def class_for_path(self, path):
@@ -125,7 +128,7 @@ class Config:
         for rule in self.projects:
             if rule.matches(path):
                 return rule.cls, f'project rule {rule.pattern}'
-        return DEFAULT_CLASS, 'default'
+        return self.default_class, 'default'
 
     def kind_for(self, cmd):
         """The first kind whose rule matches the command line; `other` with the global default when none does."""
@@ -223,6 +226,17 @@ def build(data, total, source='(defaults)'):
             preemptible=expect(spec.get('preemptible', name != 'p0'), bool, f'{where}: classes.{name}.preemptible',
                                'true or false'),
         )
+    prio = expect(data.get('priority', {}), dict, f'{where}: [priority]', 'a table')
+    cfg.default_class = prio.get('default_class', DEFAULT_CLASS)
+    if cfg.default_class not in CLASSES:
+        raise ConfigError(f'{where}: priority.default_class: unknown class {cfg.default_class!r}')
+    cfg.freeze = expect(prio.get('freeze', True), bool, f'{where}: priority.freeze', 'true or false')
+    for pattern in expect(prio.get('never', []), list, f'{where}: priority.never', 'a list of regular expressions'):
+        try:
+            re.compile(expect(pattern, str, f'{where}: priority.never', 'a regular expression'))
+        except re.error as e:
+            raise ConfigError(f'{where}: priority.never: bad regular expression: {e}') from e
+        cfg.never_freeze.append(pattern)
     for name, size in expect(data.get('pools', {}), dict, f'{where}: [pools]', 'a table').items():
         if not 1 <= expect(size, int, f'{where}: pools.{name}', 'a whole number of units') <= 1000:
             raise ConfigError(f'{where}: pools.{name}: a pool has 1..1000 units, got {size}')

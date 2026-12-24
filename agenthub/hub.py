@@ -13,6 +13,7 @@ from . import config as configmod
 from . import history as historymod
 from . import pressure
 from . import system
+from . import watch
 from .scheduler import ACTIVE, Machine, Run, Scheduler, SchedulerError, run_from, session_from, to_dict
 
 log = logging.getLogger('agenthub')
@@ -57,7 +58,7 @@ def session_arg(msg):
 
 class Hub:
     def __init__(self, cfg, pfx, cgroups, state, clock=time.time, stop_unit=system.stop_unit, read_machine=None,
-                 history=None, pressure_paths=None, use_triggers=True):
+                 history=None, pressure_paths=None, use_triggers=True, watch_processes=False):
         self.cfg = cfg
         self.pfx = pfx
         self.cg = cgroups
@@ -90,6 +91,8 @@ class Hub:
         self.done = None
         self.loop = None
         self.tick_interval = TICK
+        self.watcher = (watch.Watcher(cfg, state, self.sched.sessions, pfx, self.add_news)
+                        if watch_processes and cfg.freeze else None)
 
     # machine
 
@@ -145,6 +148,8 @@ class Hub:
             if session.pid and not self.open_pidfd(session.id, session.pid):
                 self.remove(file)
                 continue
+            if not session.override:   # the rules may have changed since
+                session.cls, session.source = self.cfg.class_for_path(session.cwd)
             self.sched.sessions[session.id] = session
         live = {rid: (cls, d) for cls, rid, d in self.cg.scopes() if system.populated(d)}
         for file in glob.glob(self.path('runs', '*.json')):
@@ -626,6 +631,8 @@ class Hub:
                             'admissions': self.admissions(),
                             'pools': {name: {'size': size, 'held_by': held.get(name, [])}
                                       for name, size in self.cfg.pools.items()}},
+                'processes': self.watcher.status() if self.watcher is not None else [],
+                'unregistered': self.watcher.unregistered() if self.watcher is not None else [],
                 'sessions': [record(s) for s in self.sched.sessions.values()],
                 'runs': [dict(record(r), current=m.run_current.get(r.id),
                               cpu_usec=system.cpu_usage_usec(self.cg.run_dir(r.cls, r.id)))
@@ -648,6 +655,17 @@ class Hub:
             if not self.done.done():
                 self.done.set_exception(e)
 
+    async def watching(self):
+        """Priority over running work, on its own beat. A bug here ends the hub: nothing may stay frozen unwatched."""
+        try:
+            while True:
+                await asyncio.sleep(watch.EVERY)
+                self.watcher.tick()
+        except Exception as e:
+            log.exception('watching processes failed')
+            if not self.done.done():
+                self.done.set_exception(e)
+
     async def ticks(self):
         while True:
             await asyncio.sleep(self.tick_interval)
@@ -665,7 +683,7 @@ class Hub:
             self.schedule()
             self.sched.forget()
             system.notify('WATCHDOG=1')
-            if self.sched.idle() and not self.conns and time.monotonic() - self.last_activity > self.cfg.idle_exit:
+            if self.cfg.idle_exit and self.sched.idle() and not self.conns and time.monotonic() - self.last_activity > self.cfg.idle_exit:
                 log.info('idle for %.0fs, exiting', self.cfg.idle_exit)
                 self.done.set_result(None)
                 return
@@ -700,6 +718,10 @@ class Hub:
             with open(pid_path, 'w') as f:
                 f.write(f'{os.getpid()} {system.started_at(os.getpid())}\n')
         ticker = asyncio.create_task(self.tick())
+        watching = None
+        if self.watcher is not None:
+            watch.thaw_all(self.state)   # left by a hub that was killed
+            watching = asyncio.create_task(self.watching())
         system.notify('READY=1')
         log.info('serving (config %s, budget %s, reserve %s)', self.cfg.source,
                  configmod.format_size(self.cfg.agent_budget), configmod.format_size(self.cfg.desktop_reserve))
@@ -707,6 +729,9 @@ class Hub:
             await self.done
         finally:
             ticker.cancel()
+            if watching is not None:
+                watching.cancel()
+                self.watcher.close()
             self.server.close()
             if pid_path:
                 self.remove(pid_path)
@@ -753,6 +778,6 @@ def main():
         return 78
     sock = system.activated_socket() or listening_socket(system.socket_path(pfx))
     hub = Hub(cfg, pfx, system.Cgroups(pfx), system.state_dir(pfx),
-              history=historymod.History(historymod.default_path(pfx)))
+              history=historymod.History(historymod.default_path(pfx)), watch_processes=True)
     asyncio.run(hub.serve(sock))
     return 0

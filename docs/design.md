@@ -252,11 +252,33 @@ victim is still alive (up to 20 s: a run that ignores `SIGTERM` keeps its memory
 at a time: stopping one build usually ends the pressure, and stopping three would throw away work for nothing.
 With no candidate the hub only pauses.
 
-**Freezing is not used for memory.** A frozen cgroup keeps its memory; pausing a run does not relieve memory
-pressure. Freezing is only a possible future option for CPU-bound background runs.
+**Freezing is not used for memory.** A frozen run keeps its memory; pausing it does not relieve memory pressure.
 
-**CPU is left to the kernel.** Weights already give the right share under contention. The hub only reports CPU
-pressure; it does not regulate CPU in user space.
+### 6.1 Priority over running work
+
+CPU weights only share between slices, and most commands never pass through the queue. So the hub also watches
+`/proc` every 0.5 s (`agenthub/watch.py`) and finds every process that carries `AGENTHUB_SESSION` in its
+environment: whatever an agent started, background jobs included. Agents themselves, their hooks and MCP servers do
+not carry it. A session without the integration is found too: the agent's process, and everything under the shell it
+starts for a tool call. Anything above an agent process (a tmux server, a terminal) is never touched. A run is the topmost
+marked process with everything under it. Its class: the one given to the session by hand, else the project rule for
+the folder it works in, else its session's.
+
+- **A run of a higher class starts to work** (≥ 0.5 core): every working run of a lower class is frozen (`cgroup.freeze`).
+- **The rest is handed down.** After 2 s of measuring, frozen runs go on in class order, each only when the cores it
+  took before fit into what is left below 90 % of the CPU. A run that does not fit is passed over for a smaller one.
+- **The CPU is full again** while a higher class works: the lowest, newest runs are frozen until it fits, and are not
+  tried again for 10 s.
+- **The higher class ends**, or does nothing for 3 s: the next class goes on at once.
+
+Runs of one class never freeze each other. Without higher work nothing is frozen, however full the CPU is. Why not
+`SIGSTOP`: an agent's shell notices a stopped child and reports the command as failed (exit 147); a frozen cgroup looks
+like a slow command. Most runs share a cgroup with their terminal, so a run that starts to work is moved to a scope of
+its own, `agenthub-seen-*.scope` in the slice of its class (`StartTransientUnit` with its pids), and takes that class's
+CPU weight with it; a run already alone in its scopes is frozen where it is. The frozen
+cgroups are written to `frozen.json` before the freeze; a starting hub, a stopping hub and the
+unit's `ExecStopPost=agenthub thaw` continue them, so a killed hub leaves nothing frozen. The clock of a `timeout`
+around a frozen command keeps running: a run frozen for 30 s or more is named to its session when it ends.
 
 ## 7. Visibility
 
@@ -342,9 +364,14 @@ when the room it needed appears, through a news file its integration reads ([cla
 desktop_reserve = "4G"      # never handed to agent work (default 15 %)
 agent_budget = "auto"       # RAM minus desktop_reserve
 default_estimate = "1G"     # a run with no estimate and no matching kind
-idle_exit = "10m"           # the hub exits when idle; the socket starts it again
+idle_exit = "10m"           # the hub exits when idle; the socket starts it again; 0: it runs from login on, always
 aging_step = "5m"           # a waiting run rises one class per this much waiting, up to p1
 system_pressure = true      # also react to /proc/pressure/memory, not only to the agent slice
+
+[priority]
+freeze = true               # freeze running work of lower classes while a higher one works (§6.1)
+default_class = "p2"        # for folders no project rule names
+never = ['--data=\S*/live'] # command lines that are never frozen (regular expressions)
 
 [classes]
 p0 = { cpu_weight = 1000, memory_low = "2G", preemptible = false }

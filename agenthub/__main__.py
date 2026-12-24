@@ -39,6 +39,8 @@ def parser():
     adm.add_argument('action', nargs='?', choices=('pause', 'resume'), help='without it: show the state')
     adm.add_argument('--reason', default='paused by hand')
 
+    sub.add_parser('thaw', help='continue everything a stopped hub left frozen (its unit runs this)')
+
     stop = sub.add_parser('stop', help='stop a run (or take it out of the queue)')
     stop.add_argument('run', type=int)
     stop.add_argument('--reason', default='stopped by hand')
@@ -372,6 +374,10 @@ def main(argv=None):
     args = parser().parse_args(argv)
     if args.command in ('task', 'tasks'):
         return task_main(args)
+    if args.command == 'thaw':
+        from . import system, watch
+        print(f'continued {watch.thaw_all(system.state_dir(system.prefix()))} processes')
+        return 0
     if args.command == 'hub':
         from .hub import main as hub_main
         return hub_main()

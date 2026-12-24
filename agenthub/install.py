@@ -63,9 +63,10 @@ def units(pfx, cfg, python=sys.executable, root=system.ROOT, tasks_toml=None, pa
         f'[Socket]\nListenStream=%t/{pfx}.sock\nSocketMode=0600\nRemoveOnStop=yes\n\n[Install]\nWantedBy=sockets.target\n')
     out[f'{pfx}.service'] = (
         f'[Unit]\nDescription=agenthub: load hub for agent sessions\nRequires={pfx}.socket\nAfter={pfx}.socket\n\n'
-        f'[Service]\nType=notify\nNotifyAccess=main\nExecStart={unit_quote(python)} -P -m agenthub hub\n{env}'
+        f'[Service]\nType=notify\nNotifyAccess=main\nExecStart={unit_quote(python)} -P -m agenthub hub\n'
+        f'ExecStopPost={unit_quote(python)} -P -m agenthub thaw\n{env}'
         'WatchdogSec=30\nRestart=on-failure\nRestartSec=1\nRestartPreventExitStatus=78\n'
-        'MemoryMax=256M\nCPUWeight=200\n')
+        'MemoryMax=256M\nCPUWeight=200\n\n[Install]\nWantedBy=default.target\n')
     # the dispatcher of the task queue: lives long, starts executors through the hub; exit 78 = another one serves
     tasks_env = env + f'Environment={unit_quote("AGENTHUB_TASKS_CONFIG=" + tasks_toml)}\n'
     if path:   # the user manager's PATH rarely has ~/.local/bin; executors need the PATH their owner uses
@@ -126,6 +127,8 @@ def install(runtime=False):
     system.systemctl('daemon-reload', check=True)
     system.systemctl('enable' if not runtime else 'start', *(['--now'] if not runtime else []), f'{pfx}.socket',
                      check=True)
+    if not runtime and not cfg.idle_exit:   # never idle: the hub is there from login on, before any session
+        system.systemctl('enable', '--now', f'{pfx}.service')
     # a runtime install (the integration tests) never starts the queue: it would take the owner's real tasks
     queue = not runtime and os.path.exists(tasks_config())
     if not runtime:
@@ -147,7 +150,7 @@ def uninstall(runtime=False):
     system.systemctl('stop', tasks_unit(pfx))   # apart: a unit an older install never wrote fails only its own call
     system.systemctl('stop', f'{pfx}.socket', f'{pfx}.service')
     if not runtime:
-        system.systemctl('disable', f'{pfx}.socket')
+        system.systemctl('disable', f'{pfx}.socket', f'{pfx}.service')
         system.systemctl('disable', tasks_unit(pfx))
     removed = 0
     for name in [system.root_slice(pfx), *(system.class_slice(pfx, c) for c in CLASSES), f'{pfx}.socket',

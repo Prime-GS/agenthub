@@ -34,6 +34,7 @@ class UnitsTest(unittest.TestCase):
         self.assertEqual(unit_quote('/a b/%h "q"'), '"/a b/%%h \\"q\\""')
         out = units('agenthubtest', c.build({}, 8 * GIB), python='/opt/py 3/python3', root='/src/my repo')
         self.assertIn('ExecStart="/opt/py 3/python3" -P -m agenthub hub', out['agenthubtest.service'])
+        self.assertIn('ExecStopPost="/opt/py 3/python3" -P -m agenthub thaw', out['agenthubtest.service'])
         self.assertIn('Environment="PYTHONPATH=/src/my repo" AGENTHUB_PREFIX=agenthubtest', out['agenthubtest.service'])
 
 

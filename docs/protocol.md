@@ -130,7 +130,10 @@ config source, `pressure` (`memory`, `agents` and `cpu`, each `{"some": {"avg10"
 `cmd`, `cwd`, `kind`, `class`, `estimate`, `requested`, `wait`, `state`, `reason`, `granted`, `started`, `ended`,
 `unit`, `pid`, `exit`, `peak`, `stopping`, `pools`, `fp` (the history fingerprint), `estimate_source`, `shed`,
 `cpu_usec`. `runs` are the granted and running runs, with `current` memory and the live `cpu_usec`; `queue` adds
-`position` and `effective_class`; `recent` holds the last ten finished runs.
+`position` and `effective_class`; `recent` holds the last ten finished runs. `processes` lists the working and frozen
+runs found in `/proc` ([design.md](design.md) §6.1): `pid`, `session`, `class`, `state` (`running` or `frozen`),
+`cores` now, `need` (cores before the freeze), `frozen_for`, `rss`, `cwd`, `cmd`; `unregistered` lists agent processes
+that never sent `session.start`.
 
 ## Control
 
