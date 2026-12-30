@@ -62,8 +62,64 @@ class ArbiterTest(unittest.TestCase):
         self.step(0, *runs)
         self.assertEqual(self.step(1, *runs, tree(4, 'p1', 8)), ([], []))
 
+    def test_under_a_cap_work_is_handed_out_below_it(self):
+        self.a = watch.Arbiter(10, 0.8)   # room up to 7.2 cores
+        self.step(0, tree(1, 'p2', 3))
+        self.step(1, tree(1, 'p2', 3), tree(2, 'p1', 5))
+        self.assertEqual(self.step(4, tree(1, 'p2', 0), tree(2, 'p1', 5)), ([], []))
+        self.assertEqual(self.step(5, tree(1, 'p2', 0), tree(2, 'p1', 4)), ([], [1]))
+        self.assertEqual(self.step(7, tree(1, 'p2', 2), tree(2, 'p1', 6)), ([1], []))
+
     def test_a_small_command_of_a_higher_class_freezes_nobody(self):
         self.assertEqual(self.step(0, tree(1, 'p2', 9), tree(2, 'p1', 0.2)), ([], []))
+
+
+class CapTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix='agenthub-cap-')
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.now = 0.0
+        self.cap = watch.Cap(0.8, self.dir, cpus=10, clock=lambda: self.now, stat=os.path.join(self.dir, 'stat'))
+        self.all = self.idle = self.usec = 0
+
+    def after(self, busy, agents, seconds=1):
+        """One look after `seconds` in which the machine and the agent slice used so many cores."""
+        self.now += seconds
+        self.all += 1000 * seconds
+        self.idle += int((10 - busy) * 100 * seconds)
+        self.usec += int(agents * 1e6 * seconds)
+        with open(os.path.join(self.dir, 'stat'), 'w') as f:
+            f.write(f'cpu  {self.all - self.idle} 0 0 {self.idle} 0 0 0 0 0 0\n')
+        with open(os.path.join(self.dir, 'cpu.stat'), 'w') as f:
+            f.write(f'usage_usec {self.usec}\n')
+        self.cap.tick()
+
+    def quota(self):
+        with open(os.path.join(self.dir, 'cpu.max')) as f:
+            return round(int(f.read().split()[0]) / watch.PERIOD, 1)
+
+    def test_agents_get_the_limit_minus_the_desktop(self):
+        with open(os.path.join(self.dir, 'cpu.max'), 'w') as f:
+            f.write('max 100000\n')
+        self.after(9, 8)
+        self.assertIsNone(self.cap.wrote)   # one look measures nothing
+        self.after(9, 8)
+        self.assertEqual(self.quota(), 6.7)
+        self.after(10, 7)
+        self.assertEqual(self.quota(), 4.7)   # the desktop grew: at once
+        self.after(5, 5)
+        self.assertEqual(self.quota(), 5.3)   # it went quiet: step by step
+        self.after(10, 0)
+        self.assertEqual(self.quota(), 2.0)   # never under the floor
+        self.cap.close()
+        self.assertEqual(self.quota(), 8.0)   # without a hub: the plain share
+
+    def test_no_slice_no_cap(self):
+        with open(os.path.join(self.dir, 'stat'), 'w') as f:
+            f.write('cpu  1 0 0 1 0 0 0 0 0 0\n')
+        self.cap.tick()
+        self.cap.close()
+        self.assertFalse(os.path.exists(os.path.join(self.dir, 'cpu.max')))
 
 
 class Own(watch.Watcher):

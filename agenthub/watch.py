@@ -30,6 +30,10 @@ IDLE_AFTER = 3.0       # a run without work for this long no longer holds others
 SETTLE = 2.0           # after a freeze: measure what the higher class really takes before handing out the rest
 BACKOFF = 10.0         # a run frozen because the CPU was full is not tried again before this
 FULL = 0.9             # share of the CPU handed out; above it the lowest runs are frozen
+FLOOR = 0.2            # share of the cores agent work keeps however busy the desktop is
+SPARE = 0.03           # share of the cores kept free under the cap: the desktop's bursts between two looks go there
+EASE = 0.2             # how much of a fall in the desktop's load is handed to agents per look
+PERIOD = 100_000       # microseconds: the period of the CPU quota
 TELL_AFTER = 30.0      # a run frozen this long in all is mentioned to its session when it ends
 MARKER = b'AGENTHUB_SESSION='
 AGENTS = {'claude', 'codex'}
@@ -65,8 +69,9 @@ class Memory:
 class Arbiter:
     """Who runs and who is frozen. Pure: gets measured runs, returns the keys to freeze and to thaw."""
 
-    def __init__(self, cpus):
+    def __init__(self, cpus, share=1.0):
         self.cpus = cpus
+        self.share = share            # the machine's cap: work is handed out below it
         self.known = {}
         self.settled = 0.0
 
@@ -86,7 +91,7 @@ class Arbiter:
                     arrived.append(r)
                 m.worked = now
                 m.need = max(r.cores, m.need * 0.95)
-        limit = FULL * self.cpus
+        limit = FULL * self.share * self.cpus
         working = [r for r in runs if not self.frozen(r.key) and self.known[r.key].worked is not None
                    and now - self.known[r.key].worked <= IDLE_AFTER]
         movable = [r for r in runs if not r.protected and not self.frozen(r.key) and r.cores >= TOUCH]
@@ -130,6 +135,60 @@ class Arbiter:
         if out:
             self.settled = max(self.settled, now + 2 * EVERY)   # let the thawed ones show what they take
         return out
+
+
+class Cap:
+    """Keeps the whole machine under a share of its cores: agent work gets that share minus what everything else takes.
+    Written straight into the agent slice's `cpu.max`, so nothing is stopped, only slowed."""
+
+    def __init__(self, share, directory, cpus=None, clock=time.monotonic, stat='/proc/stat'):
+        self.cpus = cpus or os.cpu_count() or 1
+        self.total = share * self.cpus
+        self.floor = FLOOR * self.cpus
+        self.directory = directory
+        self.clock = clock
+        self.stat = stat
+        self.last = None              # (time, all ticks, idle ticks, the slice's CPU microseconds)
+        self.others = 0.0             # cores used outside the agent slice, smoothed
+        self.wrote = None
+
+    def step(self, busy, agents):
+        """The cores agent work may take now. Others' growth counts at once, their fall slowly: no swinging."""
+        others = max(0.0, busy - agents)
+        self.others = others if others > self.others else self.others + (others - self.others) * EASE
+        return max(self.floor, self.total - SPARE * self.cpus - self.others)
+
+    def tick(self):
+        with open(self.stat) as f:
+            v = [int(x) for x in f.readline().split()[1:9]]
+        used = system.cpu_usage_usec(self.directory)
+        if used is None:              # the slice exists only while something runs in it
+            self.last = None
+            return
+        now, before = self.clock(), self.last
+        self.last = (now, sum(v), v[3] + v[4], used)
+        if before is None or now <= before[0] or self.last[1] <= before[1]:
+            return
+        busy = (1 - (self.last[2] - before[2]) / (self.last[1] - before[1])) * self.cpus
+        self.write(self.step(busy, max(0, used - before[3]) / 1e6 / (now - before[0])))
+
+    def write(self, cores):
+        text = f'{int(cores * PERIOD)} {PERIOD}'
+        path = os.path.join(self.directory, 'cpu.max')
+        try:
+            with open(path) as f:
+                if f.read().split() == text.split():
+                    return
+            with open(path, 'w') as f:
+                f.write(text)
+            self.wrote = cores
+        except OSError as e:
+            log.debug('no CPU cap yet: %s', e)
+
+    def close(self):
+        """Without the hub the plain share holds, the same as in the slice's unit."""
+        if self.wrote is not None:
+            self.write(self.total)
 
 
 def rank(run):
@@ -201,7 +260,7 @@ class Watcher:
         self.sessions = sessions      # the scheduler's {id: Session}
         self.tell = tell or (lambda sid, line: None)
         self.clock = clock
-        self.arbiter = Arbiter(cpus or os.cpu_count() or 1)
+        self.arbiter = Arbiter(cpus or os.cpu_count() or 1, cfg.cpu_limit)
         self.never = [re.compile(p) for p in cfg.never_freeze]
         self.marks = {}               # (pid, start, comm) → session id or None
         self.used = {}                # (pid, start) → CPU ticks at the last look

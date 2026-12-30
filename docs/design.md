@@ -39,7 +39,7 @@ Non-goals:
 ```
 user@UID.service
 ├── app.slice, session.slice          desktop, browser, IDE; a drop-in adds MemoryLow=<desktop reserve>
-└── agenthub.slice                    CPUWeight=80  MemoryHigh=<agent budget>  MemoryMax=<budget + margin>
+└── agenthub.slice                    CPUWeight=80  CPUQuota=<cpu_limit>  MemoryHigh=<agent budget>  MemoryMax=<budget + margin>
     ├── agenthub-p0.slice             CPUWeight=1000  MemoryLow=<protected>   urgent, not preemptible
     ├── agenthub-p1.slice             CPUWeight=400                            high
     ├── agenthub-p2.slice             CPUWeight=100                            normal (default)
@@ -280,6 +280,18 @@ cgroups are written to `frozen.json` before the freeze; a starting hub, a stoppi
 unit's `ExecStopPost=agenthub thaw` continue them, so a killed hub leaves nothing frozen. The clock of a `timeout`
 around a frozen command keeps running: a run frozen for 30 s or more is named to its session when it ends.
 
+### 6.2 A cap on the whole machine
+
+Weights and freezing let one class take every core when nothing else wants it. `machine.cpu_limit` (default `100%`: no
+cap) keeps the whole machine under a share of its cores while agents work. Every 0.5 s the hub measures the machine and
+the agent slice, and writes `cpu.max` of `agenthub.slice`: the limit minus what everything outside the slice takes, and
+minus 3 % of the cores for bursts between two looks. When
+the desktop takes more, agents get less at the next look; when it goes quiet, they get it back a fifth per look. Agent
+work always keeps 20 % of the cores, so a desktop that is busy by itself can pass the limit. Nothing is stopped: runs
+only go slower, and the class weights divide the smaller total. §6.1 then hands out 90 % of the limit instead of 90 % of
+the machine. The slice's unit carries the plain share as `CPUQuota=`, which holds while no hub runs. A run is under the
+cap once it is in an agent slice: at once through the hub, within about a second of work otherwise.
+
 ## 7. Visibility
 
 `agenthub status` prints the machine and the queue:
@@ -363,6 +375,7 @@ when the room it needed appears, through a news file its integration reads ([cla
 [machine]
 desktop_reserve = "4G"      # never handed to agent work (default 15 %)
 agent_budget = "auto"       # RAM minus desktop_reserve
+cpu_limit = "100%"          # the whole machine stays under this share of its cores while agents work (§6.2)
 default_estimate = "1G"     # a run with no estimate and no matching kind
 idle_exit = "10m"           # the hub exits when idle; the socket starts it again; 0: it runs from login on, always
 aging_step = "5m"           # a waiting run rises one class per this much waiting, up to p1

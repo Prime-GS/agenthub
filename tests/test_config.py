@@ -60,6 +60,14 @@ class BuildTest(unittest.TestCase):
         own = c.build({'kinds': [{'name': 'e2e', 'match': 'cypress'}]}, 32 * GIB)
         self.assertEqual([k.name for k in own.kinds], ['e2e'])   # one's own list replaces the built-in one
 
+    def test_cpu_limit(self):
+        self.assertEqual(c.build({}, 8 * GIB).cpu_limit, 1.0)
+        self.assertEqual(c.build({'machine': {'cpu_limit': '80%'}}, 8 * GIB).cpu_limit, 0.8)
+        for bad in ('0%', '5%', '101%', '80', 80, 0.8, True, 'most'):
+            with self.assertRaises(c.ConfigError) as e:
+                c.build({'machine': {'cpu_limit': bad}}, 8 * GIB)
+            self.assertIn('machine.cpu_limit', str(e.exception))
+
     def test_rules(self):
         home = os.path.expanduser('~')
         cfg = c.build({'projects': [{'path': '~/work/**', 'class': 'p1'}],

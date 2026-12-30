@@ -93,6 +93,7 @@ class Hub:
         self.tick_interval = TICK
         self.watcher = (watch.Watcher(cfg, state, self.sched.sessions, pfx, self.add_news)
                         if watch_processes and cfg.freeze else None)
+        self.cap = watch.Cap(cfg.cpu_limit, cgroups.base) if watch_processes and cfg.cpu_limit < 1 else None
 
     # machine
 
@@ -628,6 +629,9 @@ class Hub:
                             'pressure': {'memory': system.pressure('/proc/pressure/memory'),
                                          'agents': system.pressure(os.path.join(self.cg.base, 'memory.pressure')),
                                          'cpu': system.pressure('/proc/pressure/cpu')},
+                            'cpu_cap': None if self.cap is None else {
+                                'share': self.cfg.cpu_limit, 'cpus': self.cap.cpus,
+                                'agents': None if self.cap.wrote is None else round(self.cap.wrote, 1)},
                             'admissions': self.admissions(),
                             'pools': {name: {'size': size, 'held_by': held.get(name, [])}
                                       for name, size in self.cfg.pools.items()}},
@@ -660,7 +664,10 @@ class Hub:
         try:
             while True:
                 await asyncio.sleep(watch.EVERY)
-                self.watcher.tick()
+                if self.watcher is not None:
+                    self.watcher.tick()
+                if self.cap is not None:
+                    self.cap.tick()
         except Exception as e:
             log.exception('watching processes failed')
             if not self.done.done():
@@ -721,6 +728,7 @@ class Hub:
         watching = None
         if self.watcher is not None:
             watch.thaw_all(self.state)   # left by a hub that was killed
+        if self.watcher is not None or self.cap is not None:
             watching = asyncio.create_task(self.watching())
         system.notify('READY=1')
         log.info('serving (config %s, budget %s, reserve %s)', self.cfg.source,
@@ -731,7 +739,10 @@ class Hub:
             ticker.cancel()
             if watching is not None:
                 watching.cancel()
-                self.watcher.close()
+                if self.watcher is not None:
+                    self.watcher.close()
+                if self.cap is not None:
+                    self.cap.close()
             self.server.close()
             if pid_path:
                 self.remove(pid_path)

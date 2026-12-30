@@ -43,10 +43,12 @@ def units(pfx, cfg, python=sys.executable, root=system.ROOT, tasks_toml=None, pa
     """{file name: content} for every unit agenthub needs; numbers come from the config at install time."""
     tasks_toml = tasks_toml or tasks_config()
     path = os.environ.get('PATH', '') if path is None else path
+    # the hub moves the quota with the desktop's load; this one holds while the hub is not there
+    quota = f'CPUQuota={cfg.cpu_limit * (os.cpu_count() or 1) * 100:.0f}%\n' if cfg.cpu_limit < 1 else ''
     out = {
         system.root_slice(pfx): (
             '[Unit]\nDescription=agenthub: agent work\n\n'
-            f'[Slice]\nCPUWeight={cfg.cpu_weight}\nMemoryHigh={cfg.agent_budget}\n'
+            f'[Slice]\nCPUWeight={cfg.cpu_weight}\n{quota}MemoryHigh={cfg.agent_budget}\n'
             f'MemoryMax={memory_max(cfg)}\nIOWeight={cfg.cpu_weight}\n'),
     }
     for cls in CLASSES:

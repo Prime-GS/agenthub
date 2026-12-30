@@ -370,6 +370,10 @@ def print_status(st):
     print(f'pressure memory some {avg("memory", "some")} full {avg("memory", "full")}  '
           f'agents some {avg("agents", "some")} full {avg("agents", "full")}  cpu some {avg("cpu", "some")}  '
           f'admissions {m.get("admissions", {}).get("reason") or "open"}')
+    cap = m.get('cpu_cap')
+    if cap:
+        agents = 'agents not measured yet' if cap['agents'] is None else f'agents up to {cap["agents"]} of {cap["cpus"]} cores'
+        print(f'cpu cap  machine {cap["share"]:.0%}  {agents}')
     if m.get('pools'):
         print('pools    ' + '  '.join(f'{name} {len(p["held_by"])}/{p["size"]}' for name, p in m['pools'].items()))
     now = time.time()

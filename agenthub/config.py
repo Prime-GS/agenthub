@@ -109,6 +109,7 @@ class Config:
     desktop_reserve: int
     agent_budget: int
     cpu_weight: int = 80
+    cpu_limit: float = 1.0        # share of all cores the machine may reach while agents work; 1.0: no cap
     default_estimate: int = 1 << 30
     idle_exit: float = 600.0
     aging_step: float = 300.0
@@ -192,6 +193,14 @@ def weight(value, where):
     return value
 
 
+def share(value, where):
+    """A share of the machine from "80%": 0.8."""
+    m = re.fullmatch(r'(\d+(?:\.\d+)?)\s*%', value.strip()) if isinstance(value, str) else None
+    if not m or not 10 <= float(m.group(1)) <= 100:
+        raise ConfigError(f'{where}: expected a share from "10%" to "100%", got {value!r}')
+    return float(m.group(1)) / 100
+
+
 def build(data, total, source='(defaults)'):
     where = source
     machine = expect(data.get('machine', {}), dict, f'{where}: [machine]', 'a table')
@@ -205,6 +214,7 @@ def build(data, total, source='(defaults)'):
         desktop_reserve=reserve,
         agent_budget=budget,
         cpu_weight=weight(machine.get('cpu_weight', 80), f'{where}: machine.cpu_weight'),
+        cpu_limit=share(machine.get('cpu_limit', '100%'), f'{where}: machine.cpu_limit'),
         default_estimate=parse_size(machine.get('default_estimate', '1G'), f'{where}: machine.default_estimate', total),
         idle_exit=parse_duration(machine.get('idle_exit', '10m'), f'{where}: machine.idle_exit'),
         aging_step=parse_duration(machine.get('aging_step', '5m'), f'{where}: machine.aging_step'),

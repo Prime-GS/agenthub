@@ -30,6 +30,13 @@ class UnitsTest(unittest.TestCase):
         self.assertIn('ListenStream=%t/agenthubtest.sock\nSocketMode=0600', out['agenthubtest.socket'])
         self.assertIn('RestartPreventExitStatus=78', out['agenthubtest.service'])
 
+    def test_cpu_limit_becomes_a_quota_of_the_agent_slice(self):
+        self.assertNotIn('CPUQuota', units('agenthubtest', c.build({}, 8 * GIB))['agenthubtest.slice'])
+        with mock.patch('os.cpu_count', return_value=18):
+            out = units('agenthubtest', c.build({'machine': {'cpu_limit': '80%'}}, 8 * GIB))
+        self.assertIn('CPUQuota=1440%\n', out['agenthubtest.slice'])
+        self.assertNotIn('CPUQuota', out['agenthubtest-p1.slice'])
+
     def test_paths_are_quoted_for_systemd(self):
         self.assertEqual(unit_quote('/a b/%h "q"'), '"/a b/%%h \\"q\\""')
         out = units('agenthubtest', c.build({}, 8 * GIB), python='/opt/py 3/python3', root='/src/my repo')
